@@ -45,7 +45,14 @@ pub fn require_admin(access_level: Option<i64>) -> Result<()> {
 
 pub fn reject_caller_authority_fields(payload: &Value) -> Result<()> {
     if let Some(obj) = payload.as_object() {
-        for forbidden in ["owner_id", "user_id", "access_level", "is_admin", "role"] {
+        for forbidden in [
+            "owner_id",
+            "user_id",
+            "user_uuid_id",
+            "access_level",
+            "is_admin",
+            "role",
+        ] {
             if obj.contains_key(forbidden) {
                 return Err(Error::unprocessable(format!(
                     "authority_field_forbidden: Caller payload cannot set '{forbidden}'"
