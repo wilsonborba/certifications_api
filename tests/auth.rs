@@ -122,7 +122,13 @@ async fn session_and_admin_boundaries_enforce_identity_and_ownership() {
     assert_eq!(own_json["display_name"], "Ana Silva");
 
     // Caller payload cannot set owner_id or access_level.
-    for field in ["owner_id", "user_id", "access_level", "is_admin"] {
+    for field in [
+        "owner_id",
+        "user_id",
+        "user_uuid_id",
+        "access_level",
+        "is_admin",
+    ] {
         let spoof = app
             .clone()
             .oneshot(

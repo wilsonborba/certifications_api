@@ -376,7 +376,8 @@ async fn add_source(
                     }
                 }
                 Some(
-                    forbidden @ ("owner_id" | "user_id" | "access_level" | "is_admin" | "role"),
+                    forbidden @ ("owner_id" | "user_id" | "user_uuid_id" | "access_level"
+                    | "is_admin" | "role"),
                 ) => {
                     return Err(Error::unprocessable(format!(
                         "authority_field_forbidden: Caller payload cannot set '{forbidden}'"

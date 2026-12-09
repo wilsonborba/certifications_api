@@ -1066,6 +1066,37 @@ async fn multipart_pdf_and_wav_uploads_stream_with_range_preview_metadata_and_qu
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap();
 
+    // 0. A form field that names the caller identity is refused before any upload.
+    let spoof_boundary = "----asodyaspoofboundary";
+    for field in ["owner_id", "user_id", "user_uuid_id"] {
+        let mut spoof = format!(
+            "--{spoof_boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\nu2\r\n"
+        )
+        .into_bytes();
+        spoof.extend(multipart_body(
+            spoof_boundary,
+            "slides.pdf",
+            "application/pdf",
+            b"%PDF-1.4\n%%EOF",
+        ));
+        let (st, _, raw) = call_raw(
+            &app,
+            "POST",
+            &format!("/studies/{sid}/sources"),
+            Some("u1"),
+            Some(&format!("multipart/form-data; boundary={spoof_boundary}")),
+            None,
+            spoof,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        assert!(
+            String::from_utf8_lossy(&raw).contains("authority_field_forbidden"),
+            "{field}"
+        );
+    }
+    assert_eq!(fsm.put_count(), 0);
+
     // 1. Multipart PDF upload: valid 1-page PDF with `% /Type /Page` comment & `/Type /Page` in stream -> page_count == 1
     let pdf_bytes = b"%PDF-1.4\n% /Type /Page\n1 0 obj<</Type /Catalog /Pages 2 0 R>>endobj\n2 0 obj<</Type /Pages /Count 1 /Kids[3 0 R]>>endobj\n3 0 obj<</Type /Page /Contents 4 0 R>>endobj\n4 0 obj<</Length 15>>stream\n/Type /Page\nendstream\nendobj\ntrailer<</Root 1 0 R>>\n%%EOF".to_vec();
     let boundary = "----asodya35boundary";
