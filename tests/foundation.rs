@@ -63,7 +63,7 @@ async fn service_starts_on_test_port_and_answers_health_ready_and_log_stream() {
     assert_eq!(health.status(), 200);
     assert_eq!(
         health.json::<serde_json::Value>().await.unwrap(),
-        serde_json::json!({"status": "ok"})
+        serde_json::json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})
     );
 
     let ready = client

@@ -274,3 +274,50 @@ pub async fn get_published(
         fields,
     })
 }
+
+/// Exact shipped document contracts, provisioned only by numbered SQL.
+pub const BUILTIN_FIELDS: &[(&str, i64, &str, &str, bool)] = &[
+    ("question-v2", 2, "prompt", "string", true),
+    ("question-v2", 2, "alternatives", "array", true),
+    ("question-v2", 2, "correct_id", "string", true),
+    ("question-v2", 2, "explanation", "string", true),
+    ("question-v2", 2, "citation_ref", "string", true),
+    ("question-v2", 2, "visual_ids", "array", true),
+    ("estimation-stats-v1", 1, "operation_kind", "string", true),
+    ("estimation-stats-v1", 1, "language", "string", true),
+    ("estimation-stats-v1", 1, "source_count", "integer", true),
+    ("estimation-stats-v1", 1, "total_bytes", "integer", true),
+    ("estimation-stats-v1", 1, "question_count", "integer", true),
+    ("estimation-stats-v1", 1, "wait_ms", "integer", true),
+    ("estimation-stats-v1", 1, "process_ms", "integer", true),
+    ("estimation-stats-v1", 1, "estimated_ms", "integer", false),
+    ("estimation-stats-v1", 1, "error_ms", "integer", false),
+    ("attempt-stats-v1", 1, "score_correct", "integer", true),
+    ("attempt-stats-v1", 1, "score_total", "integer", true),
+    ("attempt-stats-v1", 1, "completeness", "string", true),
+];
+pub async fn check_builtin_contracts(db: &AnyPool) -> Result<()> {
+    for (name, version) in [
+        ("question-v2", 2),
+        ("estimation-stats-v1", 1),
+        ("attempt-stats-v1", 1),
+    ] {
+        let schema = get_published(db, name, version)
+            .await
+            .map_err(|_| Error::unavailable())?;
+        let expected: std::collections::BTreeSet<_> = BUILTIN_FIELDS
+            .iter()
+            .filter(|(n, v, _, _, _)| *n == name && *v == version)
+            .map(|(_, _, path, kind, required)| ((*path).to_owned(), (*kind).to_owned(), *required))
+            .collect();
+        let actual: std::collections::BTreeSet<_> = schema
+            .fields
+            .into_iter()
+            .map(|field| (field.field_path, field.field_type, field.is_required))
+            .collect();
+        if actual != expected {
+            return Err(Error::unavailable());
+        }
+    }
+    Ok(())
+}

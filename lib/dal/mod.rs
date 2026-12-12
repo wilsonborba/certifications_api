@@ -85,6 +85,8 @@ impl Store {
             .max_connections(5)
             .connect(&settings.database_url)
             .await?;
+        // Read-only boot gate. Schema creation remains an explicit deployment step.
+        schemas::check_builtin_contracts(&db).await?;
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
