@@ -2,7 +2,7 @@ use crate::{
     core::{Error, Result, now},
     dal::{
         DatabaseBackend, Store,
-        cortex::{GeneratedQuestion, GenerationRequest, GenerationSource},
+        cortex::{GeneratedQuestion, GenerationRequest, GenerationResult, GenerationSource},
         fsm::sha256_hex,
         new_id,
     },
@@ -631,6 +631,61 @@ pub(crate) fn select_text_content(
     }
 }
 
+/// This is a received provider response, not a transport failure. Keep each
+/// phase's correlation even when its question text cannot be consumed.
+async fn record_cortex_response(
+    store: &Store,
+    worker_connection: Option<&WorkerConnection>,
+    job_id: &str,
+    result: &GenerationResult,
+    correction: bool,
+) -> Result<()> {
+    let code = cortex_terminal_error(result)
+        .map(|(code, _)| code)
+        .unwrap_or("cortex_outcome_unknown");
+    let query = if correction {
+        "UPDATE generation_jobs SET cortex_correction_session_id = $1,
+         cortex_correction_output_id = $2, cortex_correction_status = $3,
+         error_code = $4 WHERE id = $5 AND status = 'running'"
+    } else {
+        "UPDATE generation_jobs SET cortex_session_id = $1, cortex_output_id = $2,
+         cortex_status = $3, error_code = $4 WHERE id = $5 AND status = 'running'"
+    };
+    execute_worker_state_query(
+        store,
+        worker_connection,
+        sqlx::query(query)
+            .bind(&result.session_id)
+            .bind(&result.output_id)
+            .bind(&result.status)
+            .bind(code)
+            .bind(job_id),
+    )
+    .await?;
+    Ok(())
+}
+
+fn cortex_terminal_error(result: &GenerationResult) -> Option<(&'static str, &'static str)> {
+    if result.output_error.is_some() {
+        Some((
+            "invalid_cortex_output",
+            "Cortex completed but returned unusable question data; this request will not be replayed",
+        ))
+    } else if result.status == "failed" {
+        Some((
+            "cortex_failed",
+            "Cortex reported that the generation failed",
+        ))
+    } else if result.status != "done" {
+        Some((
+            "cortex_outcome_unknown",
+            "Cortex returned without a final result; automatic retry is disabled",
+        ))
+    } else {
+        None
+    }
+}
+
 async fn fail_job_state(
     store: &Store,
     job_id: &str,
@@ -1227,12 +1282,7 @@ async fn process_job_with_worker_connection(
             .await;
         }
     };
-    execute_worker_state_query(store, worker_connection, sqlx::query(
-        "UPDATE generation_jobs SET cortex_session_id = $1, cortex_output_id = $2, error_code = 'cortex_outcome_unknown' WHERE id = $3",
-    )
-    .bind(&result.session_id)
-    .bind(&result.output_id)
-    .bind(job_id)).await?;
+    record_cortex_response(store, worker_connection, job_id, &result, false).await?;
     let current_status: String =
         sqlx::query_scalar("SELECT status FROM generation_jobs WHERE id = $1")
             .bind(job_id)
@@ -1241,18 +1291,20 @@ async fn process_job_with_worker_connection(
     if current_status != "running" {
         return get_job(store, caller, job_id).await;
     }
-    if result.status != "done" {
-        let (code, message) = if result.status == "failed" {
-            (
-                "cortex_failed",
-                "Cortex reported that the generation failed",
-            )
-        } else {
-            (
-                "cortex_outcome_unknown",
-                "Cortex returned without a final result; automatic retry is disabled",
-            )
-        };
+    if let Some((code, message)) = cortex_terminal_error(&result) {
+        record_step!(
+            store,
+            job_id,
+            &StepMeasurement {
+                step_name: "cortex_generate".into(),
+                status: "failed".into(),
+                wait_ms: 0,
+                process_ms: cortex_inst.elapsed().as_millis() as i64,
+                started_at: cortex_started_at,
+                finished_at: now(),
+            }
+        )
+        .await?;
         return fail_job!(store, job_id, code, message).await;
     }
     let mut generated = result.questions;
@@ -1284,12 +1336,12 @@ async fn process_job_with_worker_connection(
             }
             return get_job(store, caller, job_id).await;
         }
-        generated = match store
+        let correction = match store
             .cortex
             .correct_language(&caller.user_id, &job.language, &generated)
             .await
         {
-            Ok(questions) => questions,
+            Ok(response) => response,
             Err(_) => {
                 return fail_job!(
                     store,
@@ -1300,6 +1352,24 @@ async fn process_job_with_worker_connection(
                 .await;
             }
         };
+        record_cortex_response(store, worker_connection, job_id, &correction, true).await?;
+        if let Some((code, message)) = cortex_terminal_error(&correction) {
+            record_step!(
+                store,
+                job_id,
+                &StepMeasurement {
+                    step_name: "cortex_generate".into(),
+                    status: "failed".into(),
+                    wait_ms: 0,
+                    process_ms: cortex_inst.elapsed().as_millis() as i64,
+                    started_at: cortex_started_at,
+                    finished_at: now(),
+                }
+            )
+            .await?;
+            return fail_job!(store, job_id, code, message).await;
+        }
+        generated = correction.questions;
         let current_status: String =
             sqlx::query_scalar("SELECT status FROM generation_jobs WHERE id = $1")
                 .bind(job_id)
@@ -1757,7 +1827,9 @@ async fn process_next_queued(
             sqlx::query(
             "UPDATE generation_jobs SET status = 'failed',
                  error_code = CASE WHEN error_code IN ('cortex_request_in_flight', 'cortex_correction_in_flight', 'cortex_outcome_unknown')
-                                   THEN 'cortex_outcome_unknown' ELSE 'generation_processing_failed' END,
+                                   THEN 'cortex_outcome_unknown'
+                                   WHEN error_code IN ('invalid_cortex_output', 'cortex_failed')
+                                   THEN error_code ELSE 'generation_processing_failed' END,
                  finished_at = $1
              WHERE id = $2 AND status = 'running'",
             )
@@ -1806,35 +1878,49 @@ async fn reconcile_interrupted_jobs_on_connection(
         let job_id: String = row.get("id");
         let old_error: String = row.get("error_code");
         let old_stop: String = row.get("stopped_reason");
-        let (new_status, new_error, event_type, message, started_at, finished_at) =
-            if old_error.is_empty() && old_stop == "user_stop_requested" {
-                (
-                    "cancelled",
-                    "",
-                    "cancelled",
-                    "Generation stopped before contacting Cortex after worker recovery",
-                    None,
-                    Some(now()),
-                )
-            } else if old_error.is_empty() {
-                (
-                    "queued",
-                    "",
-                    "queued",
-                    "Generation requeued after recovery before contacting Cortex",
-                    None,
-                    None,
-                )
-            } else {
-                (
-                    "failed",
-                    "cortex_outcome_unknown",
-                    "failed",
-                    "Worker stopped during or after a Cortex request; automatic retry is disabled",
-                    row.try_get::<Option<i64>, _>("started_at")?,
-                    Some(now()),
-                )
-            };
+        let (new_status, new_error, event_type, message, started_at, finished_at) = if old_error
+            .is_empty()
+            && old_stop == "user_stop_requested"
+        {
+            (
+                "cancelled",
+                "",
+                "cancelled",
+                "Generation stopped before contacting Cortex after worker recovery",
+                None,
+                Some(now()),
+            )
+        } else if old_error.is_empty() {
+            (
+                "queued",
+                "",
+                "queued",
+                "Generation requeued after recovery before contacting Cortex",
+                None,
+                None,
+            )
+        } else if matches!(
+            old_error.as_str(),
+            "invalid_cortex_output" | "cortex_failed"
+        ) {
+            (
+                "failed",
+                old_error.as_str(),
+                "failed",
+                "Worker recovered a recorded unusable or failed Cortex response; this request was not replayed",
+                row.try_get::<Option<i64>, _>("started_at")?,
+                Some(now()),
+            )
+        } else {
+            (
+                "failed",
+                "cortex_outcome_unknown",
+                "failed",
+                "Worker stopped during or after a Cortex request; automatic retry is disabled",
+                row.try_get::<Option<i64>, _>("started_at")?,
+                Some(now()),
+            )
+        };
 
         let mut tx = connection.begin().await?;
         let updated = sqlx::query(
@@ -1993,6 +2079,14 @@ pub async fn resume_generation(
     if !matches!(prev.status.as_str(), "cancelled" | "failed") {
         return Err(Error::conflict(
             "cannot_resume: Only stopped or failed generation jobs can be resumed",
+        ));
+    }
+    if matches!(
+        prev.error_code.as_str(),
+        "invalid_cortex_output" | "cortex_failed"
+    ) {
+        return Err(Error::conflict(
+            "cannot_resume_terminal_cortex_output: This provider request is terminal; review the study before starting a new generation",
         ));
     }
     if prev.error_code == "cortex_outcome_unknown" {
