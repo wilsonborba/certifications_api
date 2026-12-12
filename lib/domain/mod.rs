@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod annotations;
 pub mod attempts;
 pub mod auth;
 pub mod authoring;

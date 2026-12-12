@@ -837,9 +837,11 @@ pub(crate) async fn ensure_source_blob_readable(
         ));
     }
     let row_provenance: Option<String> =
-        sqlx::query("SELECT source_provenance FROM sources WHERE id = $1 AND owner_id = $2")
+        sqlx::query("SELECT source_provenance FROM sources WHERE id = $1 AND owner_id = $2 AND study_id=$3 AND fsm_ref=$4 AND status='ready'")
             .bind(&src.id)
             .bind(&caller.user_id)
+            .bind(study_id)
+            .bind(trimmed)
             .fetch_optional(&store.db)
             .await?
             .map(|r| r.get("source_provenance"));
@@ -852,10 +854,7 @@ pub(crate) async fn ensure_source_blob_readable(
         ));
     }
     let proven = match src.source_kind.as_str() {
-        "upload" => {
-            let expected_prefix = format!("certifications/{}/", caller.user_id);
-            trimmed.starts_with(&expected_prefix) && !src.sha256.trim().is_empty()
-        }
+        "upload" => row_provenance.as_deref() == Some("upload") && !src.sha256.trim().is_empty(),
         "fsm_ref" => {
             let owned_upload = sqlx::query(
                 "SELECT 1 FROM sources WHERE fsm_ref = $1 AND owner_id = $2 AND source_kind = 'upload' AND status = 'ready' AND sha256 <> '' LIMIT 1",
@@ -918,6 +917,9 @@ pub async fn create_prepared_study(
                 "invalid_config: Question count must be between 1 and 20",
             ));
         }
+    }
+    if trusted_service && store.annotations.is_some() {
+        return crate::domain::annotations::import_prepared(store, caller, input, quotas).await;
     }
     let mut verified_sizes = Vec::with_capacity(input.sources.len());
     let mut canonical_specs = Vec::with_capacity(input.sources.len());
@@ -1407,22 +1409,46 @@ pub async fn add_source_upload(
 
     let hash = sha256_hex(bytes);
     let fsm_key = format!("certifications/{}/{}", caller.user_id, source_id);
-    if let Err(err) = store.fsm.put_bytes(&fsm_key, bytes).await {
-        fail_cleanup("fsm_upload_failed").await;
+    let actual_ref = match store
+        .fsm
+        .put_file(&fsm_key, filename, mime_type, bytes)
+        .await
+    {
+        Ok(reference) => reference,
+        Err(err) => {
+            fail_cleanup("fsm_upload_failed").await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = quotas::commit_ledger(store, &ledger_id).await {
+        fail_cleanup("quota_commit_failed").await;
+        cleanup::delete_fsm_or_queue(store, &actual_ref).await?;
         return Err(err);
     }
-
-    quotas::commit_ledger(store, &ledger_id).await?;
     let done_ts = now();
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE sources SET sha256 = $1, fsm_ref = $2, status = 'ready', source_provenance = 'upload', updated_at = $3 WHERE id = $4",
     )
     .bind(&hash)
-    .bind(&fsm_key)
+    .bind(&actual_ref)
     .bind(done_ts)
     .bind(&source_id)
     .execute(&store.db)
-    .await?;
+    .await;
+
+    if let Err(err) = updated {
+        let receipt = sqlx::query_scalar::<_, String>(
+            "SELECT fsm_ref FROM sources WHERE id=$1 AND status='ready'",
+        )
+        .bind(&source_id)
+        .fetch_optional(&store.db)
+        .await?;
+        if receipt.as_deref() != Some(actual_ref.as_str()) {
+            fail_cleanup("source_commit_failed").await;
+            cleanup::delete_fsm_or_queue(store, &actual_ref).await?;
+            return Err(err.into());
+        }
+    }
 
     Ok(SourceSummary {
         id: source_id,
@@ -1430,7 +1456,7 @@ pub async fn add_source_upload(
         mime_type: mime_type.trim().to_string(),
         size_bytes,
         sha256: hash,
-        fsm_ref: fsm_key,
+        fsm_ref: actual_ref,
         source_kind: "upload".into(),
         status: "ready".into(),
         selection_kind: "all".into(),

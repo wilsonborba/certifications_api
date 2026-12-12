@@ -2063,12 +2063,6 @@ async fn upload_question_visual_locked(
             if guardrail::cleanup_orphan_document_with_visual_operation_lock_held(store, &doc_id)
                 .await
                 .is_err()
-                || crate::domain::cleanup::delete_fsm_or_queue_with_visual_operation_lock_held(
-                    store,
-                    &reserved_fsm_key,
-                )
-                .await
-                .is_err()
             {
                 return Err(Error::unavailable());
             }
@@ -2077,6 +2071,8 @@ async fn upload_question_visual_locked(
     };
     let ts = now();
     let publish = async {
+        sqlx::query("UPDATE question_visual_jobs SET result_fsm_ref_key=$1 WHERE render_job_id=$2")
+            .bind(&fsm_ref).bind(&input.render_job_id).execute(&mut *tx).await?;
         let next_ver: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(version_num), 0) + 1 FROM question_versions WHERE question_id = $1",
         )
@@ -2162,7 +2158,7 @@ async fn upload_question_visual_locked(
                     && receipt.get::<String, _>("question_id") == question_id
                     && receipt.get::<String, _>("prepared_question_version_id") == job_qv_id
                     && receipt.get::<String, _>("mime_type") == "image/png"
-                    && receipt.get::<String, _>("fsm_ref") == reserved_fsm_key =>
+                    && receipt.get::<String, _>("fsm_ref") == fsm_ref =>
             {
                 committed_result_qv_id = receipt.get("result_question_version_id");
                 committed_result_quiz_version_id = receipt.get("result_quiz_version_id");
