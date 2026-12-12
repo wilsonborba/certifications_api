@@ -687,7 +687,7 @@ async fn report_snapshot_survives_stop_resume_and_runs_without_fsm_reads() {
     assert_eq!(stop_status, StatusCode::OK);
     assert_eq!(stopped["status"], "cancelled");
     let (_, page) = call(&app, "GET", "/studies", Some("u1"), None).await;
-    assert_eq!(page["items"][0]["latest_generation"]["id"], jid1);
+    assert_eq!(page["items"][0]["latest_generation"]["id"], original_job_id);
     assert_eq!(page["items"][0]["latest_generation"]["queue_position"], 0);
     let (_, foreign) = call(&app, "GET", "/studies", Some("another-owner"), None).await;
     assert_eq!(foreign["items"], json!([]));

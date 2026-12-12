@@ -313,6 +313,60 @@ async fn workflow(postgres: Option<String>) {
         );
     }
     if postgres_mode {
+        let manual = studies::create_study(
+            &store,
+            &caller,
+            studies::CreateStudyInput {
+                title: "Manual PG lifecycle".into(),
+                description: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let question: authoring::CreateQuestionInput=serde_json::from_value(json!({"prompt":"How many sides has a hexagon?","alternatives":[{"id":"a","text":"Six"},{"id":"b","text":"Three"}],"correct_id":"a","explanation":"A hexagon has six sides."})).unwrap();
+        authoring::create_question(&store, &caller, &manual.id, question)
+            .await
+            .unwrap();
+        let saved = studies::get_study(&store, &caller, &manual.id, &QuotaCache::default())
+            .await
+            .unwrap();
+        assert_eq!(saved.study.status, "active");
+        assert_eq!(saved.study.expires_at, None);
+        sqlx::query("UPDATE studies SET status='draft',expires_at=1 WHERE id=$1")
+            .bind(&manual.id)
+            .execute(&store.db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/022_v2_manual_study_lifecycle.sql"
+        ))
+        .execute(&store.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            studies::get_study(&store, &caller, &manual.id, &QuotaCache::default())
+                .await
+                .unwrap()
+                .study
+                .status,
+            "active"
+        );
+        sqlx::query("UPDATE studies SET status='expired' WHERE id=$1")
+            .bind(&manual.id)
+            .execute(&store.db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/022_v2_manual_study_lifecycle.sql"
+        ))
+        .execute(&store.db)
+        .await
+        .unwrap();
+        assert!(
+            studies::get_study(&store, &caller, &manual.id, &QuotaCache::default())
+                .await
+                .is_err()
+        );
         let migration = include_str!("../migrations/019_v2_builtin_document_contracts.sql");
         let before:i64=sqlx::query_scalar("SELECT published_at FROM schema_versions WHERE schema_name='question-v2' AND version=2").fetch_one(&store.db).await.unwrap();
         sqlx::raw_sql(migration).execute(&store.db).await.unwrap();
