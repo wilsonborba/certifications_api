@@ -59,6 +59,7 @@ impl CortexClient for MockCortex {
                 .cloned()
                 .unwrap_or_else(|| "missing".into());
             Ok(GenerationResult {
+                output_error: None,
                 questions: (0..req.count)
                     .map(|idx| GeneratedQuestion {
                         prompt: format!("Estimate test question {idx}?"),
@@ -90,8 +91,16 @@ impl CortexClient for MockCortex {
         _owner_id: &'a str,
         _target_language: &'a str,
         questions: &'a [GeneratedQuestion],
-    ) -> BoxFuture<'a, CoreResult<Vec<GeneratedQuestion>>> {
-        Box::pin(async move { Ok(questions.to_vec()) })
+    ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
+        Box::pin(async move {
+            Ok(GenerationResult {
+                questions: questions.to_vec(),
+                output_error: None,
+                session_id: "correction-session".into(),
+                output_id: "correction-output".into(),
+                status: "done".into(),
+            })
+        })
     }
 
     fn fetch_timing_averages<'a>(&'a self) -> BoxFuture<'a, CoreResult<Vec<TimingAverage>>> {
