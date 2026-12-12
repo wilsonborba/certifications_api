@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add canonical immutable question visuals ([`5aa1efd`](https://github.com/wilsonborba/certifications_api/commit/5aa1efdb35ea7b5c2c8179133ee1fc08495c1e65))
 - *(authoring)* Integrate immutable question visual versions (#50) ([`dadc2ff`](https://github.com/wilsonborba/certifications_api/commit/dadc2ffb822ca0709b8c10b99a84e6f4fba55a6e))
 - *(delivery)* Stage verified releases and stream native downloads (#52) ([`4bf47f0`](https://github.com/wilsonborba/certifications_api/commit/4bf47f037a5b9a7e88d8c4ba6c0523758c957bdd))
+- *(visuals)* Use owner-scoped Reports datasets and render jobs (#54) ([`da58045`](https://github.com/wilsonborba/certifications_api/commit/da580454fa96720951c43020a63ea4f6713c3bfe))
 
 ### 🐛 Bug Fixes
 
@@ -109,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(storage)* Use scoped Media and import authorized Annotations sources (#53) ([`ed6d8f9`](https://github.com/wilsonborba/certifications_api/commit/ed6d8f95d818b3d28be1860f67340b2b9d3cdf66))
 - *(delivery)* Verify terminal release bytes before emission (#52) ([`2ed73cf`](https://github.com/wilsonborba/certifications_api/commit/2ed73cf5c229501eeb80f76d39783721e2853e82))
 - *(release)* Provision shipped document contracts and identify v2 candidate (#46) ([`09f96db`](https://github.com/wilsonborba/certifications_api/commit/09f96db23adc0948d16e3d1c2f4f1bec7be60145))
+- *(release)* Run prepared service as the unprivileged project owner (#46) ([`25e3c4f`](https://github.com/wilsonborba/certifications_api/commit/25e3c4f1f45a2f9308615d785053f638e375ffbd))
 
 ### 💼 Other Changes
 
@@ -174,6 +176,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(changelog)* Record scoped Media and prepared source delivery ([`30ab7c6`](https://github.com/wilsonborba/certifications_api/commit/30ab7c6226a265bd35c0e02689215dd0e6ff03af))
 - *(changelog)* Record native download delivery ([`668abc0`](https://github.com/wilsonborba/certifications_api/commit/668abc0c4f3b08cd5f3ad8054b35c4fa58e3fff0))
 - *(changelog)* Record release stream integrity check ([`58599f2`](https://github.com/wilsonborba/certifications_api/commit/58599f26b334b3a72dbfddf63a93f5a50c2b06c3))
+- *(changelog)* Record consolidated v2 readiness candidate ([`fa2b799`](https://github.com/wilsonborba/certifications_api/commit/fa2b799d2c59a366a9db53f932fa96593c1e92bc))
 
 ### 🎨 Styling
 
