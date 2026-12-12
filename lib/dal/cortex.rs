@@ -47,10 +47,17 @@ pub struct GenerationSource {
 
 #[derive(Clone, Debug)]
 pub struct GenerationResult {
+    /// Envelope correlation survives unusable question text. Raw output is not retained.
+    pub output_error: Option<GenerationOutputError>,
     pub questions: Vec<GeneratedQuestion>,
     pub session_id: String,
     pub output_id: String,
     pub status: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenerationOutputError {
+    InvalidQuestionArray,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,7 +79,7 @@ pub trait CortexClient: Send + Sync {
         owner_id: &'a str,
         language: &'a str,
         questions: &'a [GeneratedQuestion],
-    ) -> BoxFuture<'a, Result<Vec<GeneratedQuestion>>>;
+    ) -> BoxFuture<'a, Result<GenerationResult>>;
     fn fetch_timing_averages<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TimingAverage>>>;
 }
 
@@ -93,7 +100,7 @@ impl CortexClient for DisabledCortex {
         _owner_id: &'a str,
         _language: &'a str,
         _questions: &'a [GeneratedQuestion],
-    ) -> BoxFuture<'a, Result<Vec<GeneratedQuestion>>> {
+    ) -> BoxFuture<'a, Result<GenerationResult>> {
         Box::pin(async { Err(Error::unavailable()) })
     }
     fn fetch_timing_averages<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TimingAverage>>> {
@@ -164,20 +171,7 @@ impl CortexClient for HttpCortex {
                 .json::<CortexEnvelope<ChatResult>>()
                 .await
                 .map_err(|_| Error::unavailable())?;
-            let data = envelope.data;
-            let questions = if data.status == "done" {
-                serde_json::from_str::<Vec<GeneratedQuestion>>(&data.text).map_err(|_| {
-                    Error::unprocessable("invalid_cortex_output: Expected a JSON question array")
-                })?
-            } else {
-                Vec::new()
-            };
-            Ok(GenerationResult {
-                questions,
-                session_id: data.session_id,
-                output_id: data.output_id,
-                status: data.status,
-            })
+            parse_chat_result(envelope.data)
         })
     }
     fn correct_language<'a>(
@@ -185,7 +179,7 @@ impl CortexClient for HttpCortex {
         owner_id: &'a str,
         language: &'a str,
         questions: &'a [GeneratedQuestion],
-    ) -> BoxFuture<'a, Result<Vec<GeneratedQuestion>>> {
+    ) -> BoxFuture<'a, Result<GenerationResult>> {
         Box::pin(async move {
             let resp = self
                 .http
@@ -216,12 +210,7 @@ impl CortexClient for HttpCortex {
                 .json::<CortexEnvelope<ChatResult>>()
                 .await
                 .map_err(|_| Error::unavailable())?;
-            if envelope.data.status != "done" {
-                return Err(Error::unavailable());
-            }
-            serde_json::from_str::<Vec<GeneratedQuestion>>(&envelope.data.text).map_err(|_| {
-                Error::unprocessable("invalid_cortex_output: Expected a JSON question array")
-            })
+            parse_chat_result(envelope.data)
         })
     }
     fn fetch_timing_averages<'a>(&'a self) -> BoxFuture<'a, Result<Vec<TimingAverage>>> {
@@ -292,6 +281,47 @@ struct ChatResult {
     output_id: String,
     status: String,
     text: String,
+}
+
+/// The documented generation contract requires a bare JSON array. Do not infer
+/// arbitrary prose or strip wrappers that the producer contract does not support.
+fn parse_chat_result(data: ChatResult) -> Result<GenerationResult> {
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 256
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
+    };
+    if !valid_id(&data.session_id)
+        || !valid_id(&data.output_id)
+        || data.status.is_empty()
+        || data.status.len() > 32
+        || !data
+            .status
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c == b'_')
+    {
+        return Err(Error::unavailable());
+    }
+    let (questions, output_error) = if data.status == "done" {
+        match serde_json::from_str::<Vec<GeneratedQuestion>>(&data.text) {
+            Ok(questions) if !questions.is_empty() => (questions, None),
+            _ => (
+                Vec::new(),
+                Some(GenerationOutputError::InvalidQuestionArray),
+            ),
+        }
+    } else {
+        (Vec::new(), None)
+    };
+    Ok(GenerationResult {
+        questions,
+        output_error,
+        session_id: data.session_id,
+        output_id: data.output_id,
+        status: data.status,
+    })
 }
 
 fn generation_prompt(req: &GenerationRequest, file_ids: &[String]) -> String {
@@ -406,6 +436,7 @@ mod deadline_tests {
                 .correct_language("owner", "en", &[])
                 .await
                 .unwrap()
+                .questions
                 .is_empty()
         );
         assert!(client.fetch_timing_averages().await.is_err());
