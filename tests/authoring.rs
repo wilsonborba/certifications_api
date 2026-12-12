@@ -3297,6 +3297,14 @@ async fn lifecycle_postgres_migration_retains_legacy_and_serializes_reveal_final
     .execute(&pool)
     .await
     .unwrap();
+    // Current runtime reads the additive semantic projection after the
+    // historical024 assertions are prepared; keep the fixture fully current.
+    sqlx::raw_sql(include_str!(
+        "../migrations/025_v2_public_question_embeddings.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
     let rows = sqlx::query("SELECT id,lifecycle_status,finalized_at FROM quizzes ORDER BY id")
         .fetch_all(&pool)
         .await

@@ -16,5 +16,5 @@ CREATE TABLE IF NOT EXISTS public_question_embeddings (
         REFERENCES question_versions(id) ON DELETE CASCADE,
     CHECK (status <> 'ready' OR embedding IS NOT NULL)
 );
-CREATE INDEX public_question_embeddings_pending
+CREATE INDEX IF NOT EXISTS public_question_embeddings_pending
     ON public_question_embeddings(model_version,status,retry_at,lease_until);
