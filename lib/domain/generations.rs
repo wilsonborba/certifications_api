@@ -58,6 +58,7 @@ pub const QUESTION_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GenerationJobSummary {
+    pub launch_intent: Option<String>,
     pub id: String,
     pub study_id: String,
     pub quiz_id: Option<String>,
@@ -84,6 +85,8 @@ pub struct GenerationEvent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartGenerationInput {
+    #[serde(default)]
+    pub launch_intent: Option<String>,
     pub language: String,
     pub count: i64,
     #[serde(default)]
@@ -196,7 +199,7 @@ pub async fn get_job(
     job_id: &str,
 ) -> Result<GenerationJobSummary> {
     let row = sqlx::query(
-        "SELECT job.id, job.owner_id, job.study_id, job.quiz_id, job.status, job.language,
+        "SELECT job.id, job.owner_id, job.study_id, job.quiz_id, job.status, job.language, job.launch_intent,
                 job.requested_count,
                 CASE WHEN job.status IN ('queued', 'running') THEN (
                     SELECT COUNT(*) FROM generation_jobs AS active
@@ -214,7 +217,12 @@ pub async fn get_job(
     .ok_or_else(Error::missing)?;
     let owner_id: String = row.get("owner_id");
     require_owner(caller, &owner_id)?;
-    Ok(GenerationJobSummary {
+    Ok(summary_from_row(&row))
+}
+
+fn summary_from_row(row: &sqlx::any::AnyRow) -> GenerationJobSummary {
+    GenerationJobSummary {
+        launch_intent: row.get("launch_intent"),
         id: row.get("id"),
         study_id: row.get("study_id"),
         quiz_id: row.get("quiz_id"),
@@ -228,7 +236,62 @@ pub async fn get_job(
         queued_at: row.get("queued_at"),
         started_at: row.get("started_at"),
         finished_at: row.get("finished_at"),
-    })
+    }
+}
+
+pub async fn latest_for_studies(
+    store: &Store,
+    caller: &CallerIdentity,
+    study_ids: &[String],
+) -> Result<std::collections::HashMap<String, GenerationJobSummary>> {
+    if study_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut query = crate::dal::AnyQuery::new(
+        "SELECT job.id,job.study_id,job.quiz_id,job.status,job.language,job.requested_count,job.saved_count,job.stopped_reason,job.error_code,job.queued_at,job.started_at,job.finished_at,job.launch_intent, CASE WHEN job.status IN ('queued','running') THEN (SELECT COUNT(*) FROM generation_jobs active WHERE active.status IN ('queued','running') AND (active.queued_at < job.queued_at OR (active.queued_at=job.queued_at AND active.id<=job.id))) ELSE 0 END AS queue_position FROM (SELECT generation_jobs.*, ROW_NUMBER() OVER (PARTITION BY study_id ORDER BY queued_at DESC,id DESC) AS latest_rank FROM generation_jobs WHERE owner_id=",
+    );
+    query.push_bind_text(caller.user_id.clone());
+    query.push(" AND study_id IN (");
+    for (index, id) in study_ids.iter().enumerate() {
+        if index > 0 {
+            query.push(",");
+        }
+        query.push_bind_text(id.clone());
+    }
+    query.push(")) job WHERE job.latest_rank=1");
+    let rows = query.query().fetch_all(&store.db).await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let summary = summary_from_row(row);
+            (summary.study_id.clone(), summary)
+        })
+        .collect())
+}
+
+pub async fn latest_for_study(
+    store: &Store,
+    caller: &CallerIdentity,
+    study_id: &str,
+) -> Result<Option<GenerationJobSummary>> {
+    Ok(latest_for_studies(store, caller, &[study_id.to_owned()])
+        .await?
+        .remove(study_id))
+}
+
+async fn replay_job(
+    store: &Store,
+    caller: &CallerIdentity,
+    id: &str,
+    intent: Option<&str>,
+) -> Result<GenerationJobSummary> {
+    let job = get_job(store, caller, id).await?;
+    if intent.is_some() && intent != job.launch_intent.as_deref() {
+        return Err(Error::conflict(
+            "idempotency_conflict: Existing generation has a different launch intent",
+        ));
+    }
+    Ok(job)
 }
 
 fn is_unique_violation(error: &sqlx::Error) -> bool {
@@ -249,6 +312,15 @@ pub async fn start_generation(
     study_id: &str,
     input: StartGenerationInput,
 ) -> Result<GenerationJobSummary> {
+    if input
+        .launch_intent
+        .as_deref()
+        .is_some_and(|intent| !matches!(intent, "assessment" | "authoring"))
+    {
+        return Err(Error::unprocessable(
+            "invalid_launch_intent: Expected assessment or authoring",
+        ));
+    }
     if !matches!(input.language.as_str(), "en" | "pt-BR" | "th") {
         return Err(Error::unprocessable(
             "invalid_language: Supported languages are en, pt-BR, and th",
@@ -327,7 +399,7 @@ pub async fn start_generation(
         .fetch_optional(&store.db)
         .await?
     {
-        return get_job(store, caller, &existing_id).await;
+        return replay_job(store, caller, &existing_id, input.launch_intent.as_deref()).await;
     }
 
     // Enforce one queued or running generation per user.
@@ -348,7 +420,7 @@ pub async fn start_generation(
             .fetch_optional(&store.db)
             .await?
         {
-            return get_job(store, caller, &existing_id).await;
+            return replay_job(store, caller, &existing_id, input.launch_intent.as_deref()).await;
         }
         return Err(active_generation_conflict());
     }
@@ -377,8 +449,8 @@ pub async fn start_generation(
     let job_id = new_id();
     let ts = now();
     let insert = sqlx::query(
-        "INSERT INTO generation_jobs(id, owner_id, study_id, quiz_id, status, language, requested_count, idempotency_key, queue_position, saved_count, queued_at)
-         VALUES($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 0, $9)",
+        "INSERT INTO generation_jobs(id, owner_id, study_id, quiz_id, status, language, requested_count, idempotency_key, queue_position, saved_count, queued_at, launch_intent)
+         VALUES($1, $2, $3, $4, 'queued', $5, $6, $7, $8, 0, $9, $10)",
     )
     .bind(&job_id)
     .bind(&caller.user_id)
@@ -389,6 +461,7 @@ pub async fn start_generation(
     .bind(idem)
     .bind(queue_position)
     .bind(ts)
+    .bind(&input.launch_intent)
     .execute(&mut *tx)
     .await;
     if let Err(error) = insert {
@@ -404,7 +477,7 @@ pub async fn start_generation(
                 .fetch_optional(&store.db)
                 .await?
             {
-                return get_job(store, caller, &existing_id).await;
+                return replay_job(store, caller, &existing_id, input.launch_intent.as_deref()).await;
             }
             return Err(active_generation_conflict());
         }
@@ -1950,8 +2023,8 @@ pub async fn resume_generation(
     let ts = now();
     let mut tx = store.db.begin().await?;
     let insert = sqlx::query(
-        "INSERT INTO generation_jobs(id, owner_id, study_id, quiz_id, status, language, requested_count, idempotency_key, queue_position, saved_count, queued_at)
-         VALUES($1, $2, $3, $4, 'queued', $5, $6, '', $7, $8, $9)",
+        "INSERT INTO generation_jobs(id, owner_id, study_id, quiz_id, status, language, requested_count, idempotency_key, queue_position, saved_count, queued_at, launch_intent)
+         VALUES($1, $2, $3, $4, 'queued', $5, $6, '', $7, $8, $9, $10)",
     )
     .bind(&new_job_id)
     .bind(&caller.user_id)
@@ -1962,6 +2035,7 @@ pub async fn resume_generation(
     .bind(queue_position)
     .bind(prev.saved_count)
     .bind(ts)
+    .bind(&prev.launch_intent)
     .execute(&mut *tx)
     .await;
     if let Err(error) = insert {
