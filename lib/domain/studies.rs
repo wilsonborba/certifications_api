@@ -203,7 +203,7 @@ async fn inspect_analysis_source_bytes(
             || material.lineage.calculation_id != expected_calculation
             || material.lineage.calculation_version != expected_version
             || material.row_count != expected_rows
-            || material.lineage_sha256 != expected_lineage
+            || !material.matches_snapshot_lineage(&expected_lineage)
         {
             return Err("source_integrity_failed");
         }

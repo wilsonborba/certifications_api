@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod certificates;
 pub mod cleanup;
 pub mod estimates;
+pub mod generation_visuals;
 pub mod generations;
 pub mod guardrail;
 pub mod lifecycle;
