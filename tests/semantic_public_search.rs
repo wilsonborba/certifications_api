@@ -508,6 +508,51 @@ async fn postgres_vector_migration_claim_ranking_and_withdrawal() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+    // When explicitly authorized, exercise the exact same PostgreSQL path
+    // with real pinned vectors rather than only a deterministic HTTP double.
+    if let Ok(url) = std::env::var("CERTIFICATIONS_SEMANTIC_TEST_EMBEDDING_URL") {
+        store.embeddings = certifications_api::dal::embeddings::HttpEmbeddings::configured(&url);
+        let (quiz, _, version) = seed(
+            &store,
+            "public",
+            "A regular hexagon has six equal sides. How many edges does it have?",
+        )
+        .await;
+        rebuild(&store).await;
+        index(&store).await;
+        for text in [
+            "polygon with half a dozen edges",
+            "polígono regular com meia dúzia de lados",
+        ] {
+            let page = catalog::list_catalog_questions(&store, query(text))
+                .await
+                .unwrap();
+            assert_eq!(page.items[0].question_version_id, version);
+        }
+        assert!(
+            catalog::list_catalog_questions(
+                &store,
+                query("How should a database administrator rotate encryption keys?")
+            )
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+        );
+        sqlx::query("UPDATE quizzes SET visibility='private' WHERE id=$1")
+            .bind(&quiz)
+            .execute(&store.db)
+            .await
+            .unwrap();
+        assert!(
+            catalog::list_catalog_questions(&store, query("polygon with half a dozen edges"))
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        rebuild(&store).await;
+    }
     store.db.close().await;
 }
 
@@ -574,4 +619,52 @@ async fn withdrawal_during_document_read_is_checked_before_returning() {
         .unwrap();
     assert!(result.items.is_empty());
     server.abort();
+}
+
+#[tokio::test]
+async fn replaced_current_version_rejects_stale_vector_then_indexes_new_public_text() {
+    let mut store = Store::fixture().await;
+    store.embeddings = Arc::new(Embed::default());
+    let (quiz, _, old) = seed(&store, "public", "Which figure is a hexagon?").await;
+    rebuild(&store).await;
+    index(&store).await;
+    let (_, _, replacement) =
+        seed(&store, "private", "What is the area of a rectangular deck?").await;
+    let version = new_id();
+    sqlx::query("INSERT INTO quiz_versions(id,quiz_id,version_num,title,created_at) VALUES($1,$2,2,'Replacement fixture',50001)").bind(&version).bind(&quiz).execute(&store.db).await.unwrap();
+    sqlx::query("INSERT INTO quiz_version_questions(quiz_version_id,position,question_version_id) VALUES($1,0,$2)").bind(&version).bind(&replacement).execute(&store.db).await.unwrap();
+    sqlx::query("UPDATE quizzes SET active_version_id=$1 WHERE id=$2")
+        .bind(&version)
+        .bind(&quiz)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    assert!(
+        catalog::list_catalog_questions(&store, query("six edges"))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    rebuild(&store).await;
+    index(&store).await;
+    assert!(
+        catalog::list_catalog_questions(&store, query("six edges"))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let page = catalog::list_catalog_questions(&store, query("rectangular deck"))
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].question_version_id, replacement);
+    let stale: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public_question_embeddings WHERE question_version_id=$1",
+    )
+    .bind(&old)
+    .fetch_one(&store.db)
+    .await
+    .unwrap();
+    assert_eq!(stale, 0);
 }
