@@ -260,7 +260,14 @@ pub async fn is_fsm_ref_in_use(store: &Store, fsm_ref: &str) -> Result<bool> {
     .bind(fsm_ref)
     .fetch_one(&store.db)
     .await?;
-    Ok(certificate > 0)
+    if certificate > 0 {
+        return Ok(true);
+    }
+    let release: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_releases WHERE fsm_ref=$1")
+        .bind(fsm_ref)
+        .fetch_one(&store.db)
+        .await?;
+    Ok(release > 0)
 }
 
 async fn is_question_document_in_use(store: &Store, doc_id: &str) -> Result<bool> {
