@@ -55,6 +55,11 @@ export CARGO_TARGET_DIR="$target"
 [[ -x "$target/release/certifications-api" ]]
 [[ ! -e "$fixture/target" ]]
 cmp "$target/release/certifications-api" "$fixture/var/deploy/certifications-api"
+expected_user=$(stat -c '%U' "$fixture")
+expected_group=$(id -gn "$expected_user")
+grep -Fxq "User=$expected_user" "$fixture/var/deploy/certifications-api.service"
+grep -Fxq "Group=$expected_group" "$fixture/var/deploy/certifications-api.service"
+cp "$fixture/var/deploy/certifications-api.service" "$tmp/valid-service-unit"
 [[ "$(stat -c '%a' "$fixture/var/deploy")" == 755 ]]
 [[ "$(stat -c '%a' "$fixture/var/deploy/certifications-api")" == 755 ]]
 [[ "$(grep -c '^' "$CARGO_CALLS")" == 2 ]]
@@ -130,14 +135,22 @@ chmod 644 "$fixture/var/deploy/certifications-api.service"
 (cd "$fixture/var/deploy" && sha256sum certifications-api certifications-api.service > artifacts.sha256)
 chmod 644 "$fixture/var/deploy/artifacts.sha256"
 expect_readonly_failure env PATH="$guard_path" "$fixture/scripts/install_service.sh" --check
-cat > "$fixture/var/deploy/certifications-api.service" <<UNIT
-[Service]
-WorkingDirectory=$fixture
-ExecStart=$fixture/var/deploy/certifications-api
-UNIT
-chmod 644 "$fixture/var/deploy/certifications-api.service"
+cp "$tmp/valid-service-unit" "$fixture/var/deploy/certifications-api.service"
+for mutation in missing-user root-user duplicate-user root-group privileged-prestart; do
+  cp "$tmp/valid-service-unit" "$fixture/var/deploy/certifications-api.service"
+  case "$mutation" in
+    missing-user) sed -i '/^User=/d' "$fixture/var/deploy/certifications-api.service" ;;
+    root-user) sed -i 's/^User=.*/User=root/' "$fixture/var/deploy/certifications-api.service" ;;
+    duplicate-user) printf '\n[Service]\nUser=root\n' >> "$fixture/var/deploy/certifications-api.service" ;;
+    root-group) sed -i 's/^Group=.*/Group=root/' "$fixture/var/deploy/certifications-api.service" ;;
+    privileged-prestart) printf '\n[Service]\nPermissionsStartOnly=true\nExecStartPre=/bin/false\n' >> "$fixture/var/deploy/certifications-api.service" ;;
+  esac
+  (cd "$fixture/var/deploy" && sha256sum certifications-api certifications-api.service > artifacts.sha256)
+  expect_readonly_failure env PATH="$guard_path" "$fixture/scripts/install_service.sh" --check
+done
+cp "$tmp/valid-service-unit" "$fixture/var/deploy/certifications-api.service"
 (cd "$fixture/var/deploy" && sha256sum certifications-api certifications-api.service > artifacts.sha256)
-chmod 644 "$fixture/var/deploy/artifacts.sha256"
+chmod 644 "$fixture/var/deploy/certifications-api.service" "$fixture/var/deploy/artifacts.sha256"
 
 # Source and package validation failures remain read-only.
 printf 'source changed\n' >> "$fixture/lib/main.rs"
