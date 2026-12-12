@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 🐛 Bug Fixes
 
 - Reload owner certificate without issuing on attempt revisit ([`1f82aa1`](https://github.com/wilsonborba/certifications_api/commit/1f82aa1d10d16fabae8c48c7cd030c903f6c599e))
+- Remove unused certificate route import ([`7ff1fdf`](https://github.com/wilsonborba/certifications_api/commit/7ff1fdfd3a857a6e57a41460658fa59de5f857bd))
 
 ### ⚙️ Miscellaneous Tasks
 
@@ -17,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(gitflow)* Synchronize API v2.1.0 into feature/main ([`0b53aa8`](https://github.com/wilsonborba/certifications_api/commit/0b53aa8c414c39fb728fc423d59e1f6d82aac399))
 - *(gitflow)* Integrate persisted attempt certificate lookup ([`e1cadba`](https://github.com/wilsonborba/certifications_api/commit/e1cadba510c578f2a20aa5bca5255d99005d113b))
 - *(gitflow)* Promote certificate lookup and issuance retry ([`bdf8038`](https://github.com/wilsonborba/certifications_api/commit/bdf80380499f80e32af427cf4185eb304c807774))
+- *(release)* Prepare Certifications API v2.1.1 ([`b7b647e`](https://github.com/wilsonborba/certifications_api/commit/b7b647e28b80a24d024de59203729587122e8ee3))
+- *(gitflow)* Finalize clean certificate lookup build ([`d33cfd8`](https://github.com/wilsonborba/certifications_api/commit/d33cfd8c651cd8ce8bf2dc6ccde119ab5a134040))
+- *(gitflow)* Promote final certificate API checks ([`ef39483`](https://github.com/wilsonborba/certifications_api/commit/ef39483d52fe8fec941b82fb16221e748b54bb99))
+- *(release)* Finalize clean certificate lookup build ([`4e72621`](https://github.com/wilsonborba/certifications_api/commit/4e726215c9f067e0db504cce95cb5ab116375d44))
 ## [2.1.0] - 2026-12-12
 
 ### 🚀 Features
