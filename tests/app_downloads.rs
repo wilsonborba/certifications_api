@@ -211,3 +211,31 @@ async fn linux_metadata_is_private_until_verified_and_active() {
         StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn exact_size_corrupt_terminal_bytes_are_never_emitted() {
+    use certifications_api::domain::app_releases::{self, Platform, RegisterInput};
+    use futures_util::StreamExt;
+    let mut store = Store::fixture().await;
+    let fsm = MemoryFsm::new();
+    store.fsm = fsm.clone();
+    fsm.seed("release", b"trusted");
+    let release = app_releases::register(
+        &store,
+        Platform::Android,
+        RegisterInput {
+            version: "2.0.0".into(),
+            build_number: 1,
+            sha256: sha256_hex(b"trusted"),
+            size_bytes: 7,
+            fsm_ref: "release".into(),
+        },
+    )
+    .await
+    .unwrap();
+    fsm.seed("release", b"corrupt");
+    let mut stream = app_releases::checked_stream(&store, &release)
+        .await
+        .unwrap();
+    assert!(stream.next().await.unwrap().is_err());
+}
