@@ -111,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(delivery)* Verify terminal release bytes before emission (#52) ([`2ed73cf`](https://github.com/wilsonborba/certifications_api/commit/2ed73cf5c229501eeb80f76d39783721e2853e82))
 - *(release)* Provision shipped document contracts and identify v2 candidate (#46) ([`09f96db`](https://github.com/wilsonborba/certifications_api/commit/09f96db23adc0948d16e3d1c2f4f1bec7be60145))
 - *(release)* Run prepared service as the unprivileged project owner (#46) ([`25e3c4f`](https://github.com/wilsonborba/certifications_api/commit/25e3c4f1f45a2f9308615d785053f638e375ffbd))
+- *(visuals)* Bind authorized sources through persistence and publication (#54) ([`46a7577`](https://github.com/wilsonborba/certifications_api/commit/46a757731ffa53aaa6ffe5d47aad3e3778ab3afb))
 
 ### 💼 Other Changes
 
@@ -177,6 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(changelog)* Record native download delivery ([`668abc0`](https://github.com/wilsonborba/certifications_api/commit/668abc0c4f3b08cd5f3ad8054b35c4fa58e3fff0))
 - *(changelog)* Record release stream integrity check ([`58599f2`](https://github.com/wilsonborba/certifications_api/commit/58599f26b334b3a72dbfddf63a93f5a50c2b06c3))
 - *(changelog)* Record consolidated v2 readiness candidate ([`fa2b799`](https://github.com/wilsonborba/certifications_api/commit/fa2b799d2c59a366a9db53f932fa96593c1e92bc))
+- *(changelog)* Record owner-authorized visual rendering ([`78b0b3c`](https://github.com/wilsonborba/certifications_api/commit/78b0b3c7fa32f8149e7ecb41f157f99d2d6f49dd))
 
 ### 🎨 Styling
 
