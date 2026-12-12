@@ -5,15 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [unreleased]
+## [2.1.1] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- Reload owner certificate without issuing on attempt revisit ([`1f82aa1`](https://github.com/wilsonborba/certifications_api/commit/1f82aa1d10d16fabae8c48c7cd030c903f6c599e))
+- Remove unused certificate route import ([`7ff1fdf`](https://github.com/wilsonborba/certifications_api/commit/7ff1fdfd3a857a6e57a41460658fa59de5f857bd))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(gitflow)* Synchronize API v2.1.0 into development ([`f653d85`](https://github.com/wilsonborba/certifications_api/commit/f653d852aa50608732f414b99c962e9f614f22ca))
+- *(gitflow)* Synchronize API v2.1.0 into feature/main ([`0b53aa8`](https://github.com/wilsonborba/certifications_api/commit/0b53aa8c414c39fb728fc423d59e1f6d82aac399))
+- *(gitflow)* Integrate persisted attempt certificate lookup ([`e1cadba`](https://github.com/wilsonborba/certifications_api/commit/e1cadba510c578f2a20aa5bca5255d99005d113b))
+- *(gitflow)* Promote certificate lookup and issuance retry ([`bdf8038`](https://github.com/wilsonborba/certifications_api/commit/bdf80380499f80e32af427cf4185eb304c807774))
+- *(release)* Prepare Certifications API v2.1.1 ([`b7b647e`](https://github.com/wilsonborba/certifications_api/commit/b7b647e28b80a24d024de59203729587122e8ee3))
+- *(gitflow)* Finalize clean certificate lookup build ([`d33cfd8`](https://github.com/wilsonborba/certifications_api/commit/d33cfd8c651cd8ce8bf2dc6ccde119ab5a134040))
+- *(gitflow)* Promote final certificate API checks ([`ef39483`](https://github.com/wilsonborba/certifications_api/commit/ef39483d52fe8fec941b82fb16221e748b54bb99))
+- *(release)* Finalize clean certificate lookup build ([`4e72621`](https://github.com/wilsonborba/certifications_api/commit/4e726215c9f067e0db504cce95cb5ab116375d44))
+## [2.1.0] - 2026-12-12
 
 ### 🚀 Features
 
 - *(lifecycle)* Preserve launch intent, manual work and earned certificates (#38) ([`a677563`](https://github.com/wilsonborba/certifications_api/commit/a677563c0987148068e930bef237c4c03a928b7c))
 
+### 🧪 Testing
+
+- *(lifecycle)* Verify PostgreSQL repair and queue compatibility (#38) ([`4535832`](https://github.com/wilsonborba/certifications_api/commit/45358322bd49e0031c42bec034cd40f44d58c4b4))
+
 ### ⚙️ Miscellaneous Tasks
 
+- *(gitflow)* Synchronize Certifications API v2.0.0 into development ([`56f4d48`](https://github.com/wilsonborba/certifications_api/commit/56f4d48042a0e27cd85ce5d6f3842b803940cd5f))
 - *(gitflow)* Synchronize Certifications API v2.0.0 into feature/main ([`d708b6e`](https://github.com/wilsonborba/certifications_api/commit/d708b6e104552d3fb5fbc4a4d4133a03a0c7ba32))
+- *(gitflow)* Integrate reviewed lifecycle and certificate corrections ([`573eccd`](https://github.com/wilsonborba/certifications_api/commit/573eccd1ae8898a1186afc9ba3033690a23565f1))
+- *(gitflow)* Promote Certifications API corrections to development ([`03d7fbc`](https://github.com/wilsonborba/certifications_api/commit/03d7fbc8c2cea8743902535d3097afa2672f22f8))
+- *(release)* Promote Certifications API v2.1.0 to main ([`747002f`](https://github.com/wilsonborba/certifications_api/commit/747002fca4178866a99d58d8610da300c1796310))
 ## [2.0.0] - 2026-12-12
 
 ### 🚀 Features
@@ -215,6 +240,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ⚙️ Miscellaneous Tasks
 
+- *(release)* Merge release/v1.0.0 into main ([`89fce12`](https://github.com/wilsonborba/certifications_api/commit/89fce123e93b642809b1c9033b53e3b9adc9d09f))
 - *(release)* Sync release/v1.0.0 back to development ([`da7ef9d`](https://github.com/wilsonborba/certifications_api/commit/da7ef9dc5beaa07429ea3bae5ee9a2ee752bc5fa))
 - *(release)* Sync release/v1.0.0 back to feature/main ([`b014731`](https://github.com/wilsonborba/certifications_api/commit/b014731f5f5218f649958c424d281d595b21f826))
 - *(security)* Add app-owned ClamAV runtime without system service (#47) ([`17ff9bc`](https://github.com/wilsonborba/certifications_api/commit/17ff9bcf9633f7eecdbf1d723d31d24d9b8d0f66))
@@ -237,6 +263,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(gitflow)* Promote Cortex generation deadline correction ([`13540d0`](https://github.com/wilsonborba/certifications_api/commit/13540d075a52867c2ae20d1a3df53ce2f5740174))
 - *(gitflow)* Integrate user-scoped Reports and visual publication checks (#54) ([`72f8b0c`](https://github.com/wilsonborba/certifications_api/commit/72f8b0c813a32ebac142eede9efd2f08b2ad7199))
 - *(gitflow)* Promote reviewed rendering and publication checks ([`fccab8d`](https://github.com/wilsonborba/certifications_api/commit/fccab8dcad6a1a6110604dcd4dda252bc26db1a5))
+- *(release)* Prepare Certifications API v2.0.0 ([`624669b`](https://github.com/wilsonborba/certifications_api/commit/624669b8101f40e9bcb0c3050b01cfe55061dca8))
+- *(release)* Promote Certifications API v2.0.0 to main ([`3331957`](https://github.com/wilsonborba/certifications_api/commit/3331957df463c2cc74bc8f86968bef5dd271ea33))
 ## [1.0.0] - 2026-09-08
 
 ### 🚀 Features
