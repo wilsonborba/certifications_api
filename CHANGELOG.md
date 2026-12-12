@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [unreleased]
+
+### 🚀 Features
+
+- *(lifecycle)* Preserve launch intent, manual work and earned certificates (#38) ([`a677563`](https://github.com/wilsonborba/certifications_api/commit/a677563c0987148068e930bef237c4c03a928b7c))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(gitflow)* Synchronize Certifications API v2.0.0 into feature/main ([`d708b6e`](https://github.com/wilsonborba/certifications_api/commit/d708b6e104552d3fb5fbc4a4d4133a03a0c7ba32))
 ## [2.0.0] - 2026-12-12
 
 ### 🚀 Features

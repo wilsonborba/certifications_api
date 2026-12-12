@@ -590,6 +590,66 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cert1["verification_code"], cert2["verification_code"]);
+    let (status, page) = call(
+        &app,
+        "GET",
+        "/me/certificates?limit=1&offset=0",
+        Some("learner-1"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Derive the real attempt owner from the fixture rather than manufacturing issuance.
+    let owner: String=sqlx::query_scalar("SELECT a.owner_id FROM attempts a JOIN certificates c ON c.attempt_id=a.id WHERE c.verification_code=$1").bind(cert1["verification_code"].as_str().unwrap()).fetch_one(&store.db).await.unwrap();
+    let (_, own) = call(
+        &app,
+        "GET",
+        "/me/certificates?limit=1&offset=0",
+        Some(&owner),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(own["total"], 1);
+    assert_eq!(
+        own["items"][0]["verification_code"],
+        cert1["verification_code"]
+    );
+    let (_, next) = call(
+        &app,
+        "GET",
+        "/me/certificates?limit=1&offset=1",
+        Some(&owner),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(next["items"], json!([]));
+    assert_eq!(next["total"], 1);
+    let (_, foreign) = call(
+        &app,
+        "GET",
+        "/me/certificates",
+        Some("unrelated-owner"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(foreign["total"], 0);
+    assert_eq!(foreign["items"], json!([]));
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/me/certificates?limit=51",
+        Some(&owner),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(page["items"].is_array());
+
     let code = cert1["verification_code"].as_str().unwrap().to_string();
     // Compensation and deferred cleanup must preserve stored certificate assets.
     let (pdf_ref, image_ref): (String, String) = sqlx::query_as(

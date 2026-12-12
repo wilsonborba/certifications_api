@@ -18,6 +18,7 @@ pub const MAX_SELECTION_RANGES: usize = 100;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StudySummary {
+    pub latest_generation: Option<crate::domain::generations::GenerationJobSummary>,
     pub id: String,
     pub title: String,
     pub description: String,
@@ -692,6 +693,8 @@ async fn load_owned_study(
     }
 
     Ok(StudySummary {
+        latest_generation: crate::domain::generations::latest_for_study(store, caller, study_id)
+            .await?,
         id: row.get("id"),
         title: row.get("title"),
         description: row.get("description"),
@@ -759,6 +762,7 @@ pub async fn create_study(
     .await?;
 
     Ok(StudySummary {
+        latest_generation: None,
         id,
         title: title.to_string(),
         description: input.description.trim().to_string(),
@@ -1187,10 +1191,11 @@ pub async fn list_studies(
         .push(" OFFSET ")
         .push_bind_i64(offset);
     let rows = query.query().fetch_all(&store.db).await?;
-    let items = rows
+    let mut items = rows
         .into_iter()
         .map(|row| {
             Ok(StudySummary {
+                latest_generation: None,
                 id: row.try_get("id")?,
                 title: row.try_get("title")?,
                 description: row.try_get("description")?,
@@ -1204,6 +1209,11 @@ pub async fn list_studies(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    let mut latest = crate::domain::generations::latest_for_studies(store, caller, &ids).await?;
+    for item in &mut items {
+        item.latest_generation = latest.remove(&item.id);
+    }
     Ok(StudyHistoryPage {
         items,
         total,
