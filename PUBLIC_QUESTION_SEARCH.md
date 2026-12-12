@@ -23,7 +23,9 @@ The pinned contract is EmbeddingGemma2 retrieval v2, public model `embeddinggemm
 
 Requests have bounded response sizes, timeouts, concurrency and query rate/cache limits. No vectors, provider bodies or query/source text are logged. Query inference has a five-second total deadline, documents 30 seconds; any adapter/index error falls back to the existing literal catalog query. Source text exceeding 64 KiB remains literal-searchable without semantic inference.
 
-The cosine floor of 0.68 is **provisional**, calibrated on three approved synthetic public facts, English paraphrases, one Portuguese paraphrase and an unrelated query. It is a conservative retrieval floor, not a universal relevance guarantee. Exact literal matches remain available below it. Ranking must be reviewed against a broader public-only evaluation set before changing this value.
+The cosine floor of 0.68 is **provisional**, calibrated on three synthetic public facts and the approved public geometry/astronomy demo, English paraphrases, independent Portuguese paraphrases and an unrelated query. It is a conservative retrieval floor, not a universal relevance guarantee. Exact literal matches remain available below it. Ranking must be reviewed against a broader public-only evaluation set before changing this value.
+
+For an inference rollback, clear the optional provider origin and restart normally; literal search remains available. Preserve the additive migration and existing canonical data. Old derived profiles can remain unused until an explicitly reviewed cleanup; do not drop canonical content or replay generation.
 
 ## Isolated verification
 
