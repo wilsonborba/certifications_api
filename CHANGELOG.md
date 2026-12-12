@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.3] - 2026-12-12
+
+### Security
+
+- Project only canonical choice IDs and text in public, learner, author and completed-review option arrays, removing legacy answer flags and arbitrary nested metadata without rewriting stored versions.
+- Keep correct choices and explanations absent from pre-submission projections while preserving authorized author editing and completed attempt review.
+
+### Authoring
+
+- Add an answer-neutral owner composition list with `GET /studies/{id}/questions?view=preview` and an owner-scoped single-question read for explicit editing.
+- Accept `expected_version_id` on question updates and reject a stale preview with 409 before writing another immutable version. Existing author list and update clients remain compatible.
+
+## [2.1.2] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(generation)* Retain provider correlation for unusable responses (#38) ([`42ce0d2`](https://github.com/wilsonborba/certifications_api/commit/42ce0d2e9fbbe1763581e42c16dd6032911060d5))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(gitflow)* Synchronize development with v2.1.1 ([`d6bf3f7`](https://github.com/wilsonborba/certifications_api/commit/d6bf3f7e35b455acda27aa80d073521737740183))
+- *(gitflow)* Synchronize feature line with v2.1.1 ([`95aeb2a`](https://github.com/wilsonborba/certifications_api/commit/95aeb2af971a90154bd915d196a6add9cea965f3))
 ## [2.1.1] - 2026-12-12
 
 ### 🐛 Bug Fixes
