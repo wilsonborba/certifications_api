@@ -131,11 +131,29 @@ async fn prepare_visual_job(
     SessionUser(caller): SessionUser,
     Path((study_id, question_id)): Path<(String, String)>,
     Json(body): Json<authoring::PrepareVisualJobInput>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> Result<axum::response::Response> {
     let res =
         authoring::prepare_question_visual_job(&app.store, &caller, &study_id, &question_id, body)
             .await?;
-    Ok((StatusCode::CREATED, Json(json!(res))))
+    use axum::response::IntoResponse;
+    Ok(match res {
+        authoring::PreparedVisualJobOutcome::Created(job) => {
+            (StatusCode::CREATED, Json(json!(job))).into_response()
+        }
+        authoring::PreparedVisualJobOutcome::Limited {
+            retry_after_seconds,
+        } => {
+            let mut response=(StatusCode::TOO_MANY_REQUESTS,Json(json!({"error":"render_job_limit","message":"Discard an owned render job or wait for its expiry"}))).into_response();
+            response.headers_mut().insert(
+                "retry-after",
+                retry_after_seconds
+                    .to_string()
+                    .parse()
+                    .map_err(|_| Error::unavailable())?,
+            );
+            response
+        }
+    })
 }
 
 async fn upload_visual(
