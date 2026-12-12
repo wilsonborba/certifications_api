@@ -280,18 +280,20 @@ async fn workflow(postgres: Option<String>) {
                 .unwrap();
         assert_eq!(published.questions.len(), 1);
     }
-    let calls = state.calls.lock().unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|s| s.as_str() == "media-upload")
-            .count(),
-        2
-    );
-    assert_eq!(
-        calls.iter().filter(|s| s.as_str() == "cortex-chat").count(),
-        2
-    );
+    {
+        let calls = state.calls.lock().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|s| s.as_str() == "media-upload")
+                .count(),
+            2
+        );
+        assert_eq!(
+            calls.iter().filter(|s| s.as_str() == "cortex-chat").count(),
+            2
+        );
+    }
     store.db.close().await;
     task.abort();
 }

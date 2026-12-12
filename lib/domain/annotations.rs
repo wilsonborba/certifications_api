@@ -160,6 +160,9 @@ pub async fn import_prepared(
                     serde_json::from_slice(&raw).map_err(|_| Error::unavailable())?;
                 if metadata.get("checksum").and_then(Value::as_str) != Some(source.sha256.as_str())
                     || metadata.get("size").and_then(Value::as_i64) != Some(source.size_bytes)
+                    || metadata.get("content_type").and_then(Value::as_str)
+                        != Some(source.mime_type.as_str())
+                    || metadata.get("status").and_then(Value::as_str) != Some("ready")
                 {
                     return Err(Error::conflict("source_changed: Annotations file changed"));
                 }
