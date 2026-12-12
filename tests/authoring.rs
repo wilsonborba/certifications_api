@@ -188,6 +188,8 @@ fn test_settings() -> Settings {
         couch_password: String::new(),
         fsm_url: String::new(),
         fsm_key: String::new(),
+        fsm_app_name: "certifications".into(),
+        annotations_url: String::new(),
         cortex_url: String::new(),
         reports_url: String::new(),
         gateway_url: String::new(),
@@ -249,7 +251,7 @@ async fn publish_question_schema(store: &Store) {
 
 async fn setup_app() -> (Router, Store, Arc<MemoryFsm>) {
     let mut store = Store::fixture().await;
-    let fsm = MemoryFsm::new();
+    let fsm = MemoryFsm::opaque();
     store.fsm = fsm.clone();
     store.reports = Arc::new(MockReports);
     publish_question_schema(&store).await;
@@ -1559,7 +1561,7 @@ async fn remote_couch_retry_preserves_reserved_document_until_expiry() {
     let mut settings = test_settings();
     settings.couch_url = format!("http://{address}");
     let mut store = Store::fixture().await;
-    let fsm = MemoryFsm::new();
+    let fsm = MemoryFsm::opaque();
     store.docs = Documents::remote(&settings, reqwest::Client::new());
     store.fsm = fsm.clone();
     store.reports = Arc::new(MockReports);

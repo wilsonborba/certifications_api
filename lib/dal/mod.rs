@@ -1,3 +1,4 @@
+pub mod annotations;
 pub mod cortex;
 pub mod documents;
 pub mod fsm;
@@ -41,6 +42,7 @@ pub const SQLITE_MIGRATIONS: [&str; 17] = [
 #[derive(Clone)]
 pub struct Store {
     pub db: AnyPool,
+    pub annotations: Option<annotations::Annotations>,
     pub(crate) database_backend: DatabaseBackend,
     pub(crate) sqlite_worker_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) question_visual_operation_slots: Arc<tokio::sync::Semaphore>,
@@ -67,6 +69,17 @@ impl Store {
             "sqlite" => DatabaseBackend::Sqlite,
             _ => return Err(Error::unavailable()),
         };
+        let annotations = annotations::Annotations::new(&settings.annotations_url)?;
+        let fsm = fsm::HttpFsm::client(
+            &settings.fsm_url,
+            &settings.fsm_key,
+            &settings.fsm_app_name,
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| Error::unavailable())?,
+        )?;
         let db = AnyPoolOptions::new()
             .max_connections(5)
             .connect(&settings.database_url)
@@ -76,12 +89,13 @@ impl Store {
             .build()
             .map_err(|_| Error::unavailable())?;
         Ok(Self {
+            annotations: Some(annotations),
             db,
             database_backend,
             sqlite_worker_lock: Arc::new(tokio::sync::Mutex::new(())),
             question_visual_operation_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             docs: documents::Documents::remote(settings, http.clone()),
-            fsm: fsm::HttpFsm::client(&settings.fsm_url, &settings.fsm_key, http.clone()),
+            fsm,
             scanner: Arc::new(scanner::ClamScanner::with_runtime(
                 &settings.clamav.clamscan_bin,
                 Some(std::path::PathBuf::from(&settings.clamav.signatures_dir)),
@@ -112,6 +126,7 @@ impl Store {
             sqlx::raw_sql(migration).execute(&db).await.unwrap();
         }
         Self {
+            annotations: None,
             db,
             database_backend: DatabaseBackend::Sqlite,
             sqlite_worker_lock: Arc::new(tokio::sync::Mutex::new(())),

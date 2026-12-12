@@ -125,13 +125,13 @@ pub async fn meter_for_owner(
     cfg: &QuotaConfig,
 ) -> Result<QuotaMeter> {
     let used: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(bytes), 0) FROM source_ledger WHERE owner_id = $1 AND state = 'committed'",
+        "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM source_ledger WHERE owner_id = $1 AND state = 'committed'",
     )
     .bind(owner_id)
     .fetch_one(&store.db)
     .await?;
     let reserved: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(bytes), 0) FROM source_ledger WHERE owner_id = $1 AND state = 'reserved'",
+        "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM source_ledger WHERE owner_id = $1 AND state = 'reserved'",
     )
     .bind(owner_id)
     .fetch_one(&store.db)
@@ -163,7 +163,7 @@ pub async fn reserve_bytes(
     }
     let mut tx = store.db.begin().await?;
     let account_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(bytes), 0) FROM source_ledger WHERE owner_id = $1 AND state IN ('reserved', 'committed')",
+        "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM source_ledger WHERE owner_id = $1 AND state IN ('reserved', 'committed')",
     )
     .bind(owner_id)
     .fetch_one(&mut *tx)
@@ -175,7 +175,7 @@ pub async fn reserve_bytes(
         ));
     }
     let study_total: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(bytes), 0) FROM source_ledger WHERE study_id = $1 AND state IN ('reserved', 'committed')",
+        "SELECT CAST(COALESCE(SUM(bytes), 0) AS BIGINT) FROM source_ledger WHERE study_id = $1 AND state IN ('reserved', 'committed')",
     )
     .bind(study_id)
     .fetch_one(&mut *tx)
