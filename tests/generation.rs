@@ -39,31 +39,8 @@ use std::sync::{
 use tokio::sync::{Barrier, Notify};
 use tower::ServiceExt;
 
-const POSTGRES_MIGRATIONS: [&str; 23] = [
-    include_str!("../migrations/001_v2_schema.sql"),
-    include_str!("../migrations/002_v2_studies_sources.sql"),
-    include_str!("../migrations/003_v2_generation_events.sql"),
-    include_str!("../migrations/004_v2_authoring_origin.sql"),
-    include_str!("../migrations/005_v2_attempt_activity.sql"),
-    include_str!("../migrations/006_v2_certificates_snapshot.sql"),
-    include_str!("../migrations/007_v2_drop_legacy_waitlist.sql"),
-    include_str!("../migrations/008_v2_quiz_question_provenance.sql"),
-    include_str!("../migrations/009_v2_public_question_search.sql"),
-    include_str!("../migrations/010_v2_source_provenance.sql"),
-    include_str!("../migrations/011_v2_study_prepared_config.sql"),
-    include_str!("../migrations/012_v2_generation_source_snapshot.sql"),
-    include_str!("../migrations/013_v2_generation_source_external_ref.sql"),
-    include_str!("../migrations/014_v2_report_source_snapshot.sql"),
-    include_str!("../migrations/015_v2_one_active_generation_per_owner.sql"),
-    include_str!("../migrations/016_v2_question_visual_jobs.sql"),
-    include_str!("../migrations/017_v2_canonical_question_visuals.sql"),
-    include_str!("../migrations/018_v2_app_releases.sql"),
-    include_str!("../migrations/019_v2_builtin_document_contracts.sql"),
-    include_str!("../migrations/020_v2_visual_report_provenance.sql"),
-    include_str!("../migrations/021_v2_generation_launch_intent.sql"),
-    include_str!("../migrations/022_v2_manual_study_lifecycle.sql"),
-    include_str!("../migrations/023_v2_generation_provider_outcomes.sql"),
-];
+#[path = "common/postgres_migrations.rs"]
+mod postgres_migrations;
 
 struct CortexGate {
     entered: Notify,
@@ -1925,8 +1902,8 @@ async fn postgres_concurrent_starts_enforce_owner_singleton_and_idempotency() {
         .connect(&url)
         .await
         .unwrap();
-    for migration in POSTGRES_MIGRATIONS {
-        sqlx::raw_sql(migration).execute(&db).await.unwrap();
+    for (_name, migration) in postgres_migrations::all() {
+        sqlx::raw_sql(&migration).execute(&db).await.unwrap();
     }
     let mut store = Store::fixture().await;
     store.db.close().await;
@@ -2090,8 +2067,8 @@ async fn postgres_queue_worker_recovery_is_serialized_and_safe() {
         .connect(&settings.database_url)
         .await
         .unwrap();
-    for migration in POSTGRES_MIGRATIONS {
-        sqlx::raw_sql(migration).execute(&provision).await.unwrap();
+    for (_name, migration) in postgres_migrations::all() {
+        sqlx::raw_sql(&migration).execute(&provision).await.unwrap();
     }
     provision.close().await;
     let mut store_a = Store::connect(&settings).await.unwrap();

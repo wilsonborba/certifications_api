@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-12
+
+### Quiz lifecycle and eligibility
+
+- Keep saved AI, manual and hybrid quizzes editable drafts until an explicit owner finish or publication decision. Finalized content is immutable; finishing privately and publishing remain separate choices.
+- Add owner-scoped draft adoption, finalization, answer-reveal consent and affirmative study capabilities. Ambiguous unused legacy private quizzes require an explicit owner decision; known publication/reuse and attempt history remain finalized.
+- Record permanent account-and-quiz answer knowledge before returning draft keys or saving supplied answers. Blind composition remains answer-neutral. Legacy full-answer clients must obtain explicit reveal consent when no prior answer knowledge is established.
+- Snapshot answer knowledge under transaction locks for new attempts, preserving normal completed results review and previously issued certificates. Existing certificate public-visibility rules are unchanged.
+- Apply numbered migration `024_v2_quiz_lifecycle_answer_knowledge.sql` explicitly before service activation. Preserve historical versions, attempts and certificates; do not drop the exposure ledger on rollback.
+
+### Public question search
+
+- Add pinned semantic retrieval for paraphrased public Active questions while preserving literal prompt, title and tag search during inference outages.
+- Index only public display text with serial bounded inference, immutable model validation and privacy checks at dispatch, completion and serving. Withdrawn, private and Draft questions remain excluded even with stale vectors.
+- Apply migration `025_v2_public_question_embeddings.sql` after the database administrator enables `vector`. Populate existing public content with the bounded, resumable search projection rebuild; no generation replay is involved.
+
 ## [2.1.3] - 2026-12-12
 
 ### Security
