@@ -50,7 +50,7 @@ work without an author browser. Keep ordinary taking/results DTOs answer-neutral
 and expose bytes only through the existing owned pinned-version visual endpoint.
 Validate selected references before uploading; compensate newly unreferenced FSM
 bytes/documents on failure. The final Draft/Active lifecycle lock remains the
-write gate. This module does not add a SQL migration or an external endpoint.
+write gate. Explicit additive migration026 records generated source/hash/reference and owned renderer template/version on the existing visual row. Historical metadata remains NULL; no provenance is invented. No external endpoint is added.
 
 Authoritative approvals: Hippo19d7a299b5314c66af9a82c7ef03c008,
 db9b7c223cd7416caf3ae0dc54368c34,2e4ec0fe2a9d4847a807fee0dc668bf9,

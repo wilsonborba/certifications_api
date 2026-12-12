@@ -15,44 +15,13 @@ pub const MAX_VISUAL_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_VISIBLE_ROWS: usize = 12;
 pub const MAX_VISIBLE_FIELDS: usize = 5;
 pub const MAX_CANDIDATES_PER_SOURCE: usize = 2;
+pub const MAX_VISUAL_PROMPT_BYTES: usize = 8 * 1024;
+pub const MAX_VISUAL_CANDIDATES: usize = 8;
 pub const MAX_GENERATED_VISUAL_BYTES: usize = 4 * 1024 * 1024;
 pub const VISUAL_WIDTH: u32 = 1024;
 pub const VISUAL_HEIGHT: u32 = 640;
 
-/// The existing Reports FieldInfo meaning, with no model-generated labels/units.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct SourceField {
-    pub name: String,
-    pub label: String,
-    #[serde(rename = "type")]
-    pub field_type: String,
-    pub role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decimals: Option<u32>,
-    #[serde(default = "missing_means")]
-    pub missing_means: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub denominator_field: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub denominator_text: Option<String>,
-}
-fn missing_means() -> String {
-    "no_data".into()
-}
-
-/// Captured alongside the rows. Metadata is evidence, not layout instructions.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ReportVisualContext {
-    pub fields: Vec<SourceField>,
-    pub title: String,
-    pub description: String,
-    pub equation: Option<String>,
-    pub language: String,
-    pub applied_filters: Value,
-    pub visual: Option<Value>,
-}
+pub use crate::dal::reports::{ReportSourceField as SourceField, ReportVisualContext};
 
 /// Server-created after ownership/selection/snapshot checks. Never an HTTP DTO.
 #[derive(Clone, Debug)]
@@ -190,7 +159,7 @@ impl GroundedSource {
                 role: role.into(),
                 unit: None,
                 decimals: None,
-                missing_means: missing_means(),
+                missing_means: "no_data".into(),
                 denominator_field: None,
                 denominator_text: None,
             });
@@ -316,6 +285,29 @@ pub fn prepare(source: &GroundedSource) -> Vec<PreparedVisual> {
         if png.len()>MAX_GENERATED_VISUAL_BYTES{return None;}
         Some(PreparedVisual{payload_sha256:sha256_hex(&png),candidate,png,is_restricted:source.is_restricted,report_external_ref:source.report_external_ref.clone()})
     }).collect()
+}
+
+/// A finite optional context budget, not a new source upload/storage quota.
+/// Only retained candidates are offered or accepted by reference validation.
+pub fn prepare_bounded(sources: &[GroundedSource]) -> Vec<PreparedVisual> {
+    let mut offered = Vec::new();
+    let mut size = 2usize;
+    for source in sources {
+        for visual in prepare(source) {
+            let Ok(encoded) = serde_json::to_vec(&visual.candidate) else {
+                continue;
+            };
+            if size.saturating_add(encoded.len() + 1) > MAX_VISUAL_PROMPT_BYTES {
+                continue;
+            }
+            size += encoded.len() + 1;
+            offered.push(visual);
+            if offered.len() == MAX_VISUAL_CANDIDATES {
+                return offered;
+            }
+        }
+    }
+    offered
 }
 
 /// The only accepted model contribution is an exact offered ID for the same
@@ -496,4 +488,152 @@ fn graph_levels(rows: &[Value], from: &str, to: &str) -> Option<BTreeMap<String,
         return None;
     }
     Some(levels)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StagedVisual {
+    pub id: String,
+    pub fsm_ref: String,
+    pub payload_sha256: String,
+    pub source_id: String,
+    pub report_external_ref: Option<String>,
+    pub source_material_sha256: String,
+    pub source_visual_ref: String,
+    pub renderer_template: String,
+    pub renderer_version: u32,
+}
+
+pub(crate) async fn recheck_source(
+    store: &crate::dal::Store,
+    caller: &crate::domain::auth::CallerIdentity,
+    study_id: &str,
+    source: &crate::domain::studies::SourceSummary,
+    expected_lineage: &str,
+) -> Result<()> {
+    use sqlx::Row;
+    let row=sqlx::query("SELECT s.owner_id,s.status,s.source_kind,s.sha256,s.fsm_ref,s.selection_kind,s.selection_spec,s.external_ref,s.is_restricted,s.report_lineage_sha256,st.owner_id AS study_owner FROM sources s JOIN studies st ON st.id=s.study_id WHERE s.id=$1 AND s.study_id=$2")
+        .bind(&source.id).bind(study_id).fetch_optional(&store.db).await?.ok_or_else(Error::missing)?;
+    if row.get::<String, _>("owner_id") != caller.user_id
+        || row.get::<String, _>("study_owner") != caller.user_id
+        || row.get::<String, _>("status") != "ready"
+        || row.get::<String, _>("sha256") != source.sha256
+        || row.get::<String, _>("fsm_ref") != source.fsm_ref
+        || row.get::<String, _>("source_kind") != source.source_kind
+        || row.get::<String, _>("selection_kind") != source.selection_kind
+        || row.get::<String, _>("selection_spec") != source.selection_spec
+        || row.get::<String, _>("external_ref") != source.external_ref
+        || (row.get::<i64, _>("is_restricted") != 0) != source.is_restricted
+        || row.get::<String, _>("report_lineage_sha256") != expected_lineage
+    {
+        return Err(Error::conflict(
+            "visual_source_changed: Selected source changed before artifact persistence",
+        ));
+    }
+    if source.source_kind == "report" {
+        let (project, report, dataset) =
+            crate::domain::studies::parse_report_external_ref(&source.external_ref)?;
+        let access = store
+            .reports
+            .check_report_access(&caller.user_id, project, report)
+            .await?;
+        let material = store
+            .reports
+            .fetch_report_dataset(&caller.user_id, project, report, dataset)
+            .await?;
+        if (access.is_restricted || material.is_restricted) != source.is_restricted
+            || !material.matches_snapshot_lineage(expected_lineage)
+            || sha256_hex(&material.bytes) != source.sha256
+        {
+            return Err(Error::conflict(
+                "visual_source_changed: Authorized report values or field meaning changed before persistence",
+            ));
+        }
+    } else {
+        crate::domain::studies::ensure_source_blob_readable(store, caller, study_id, source)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn stage(
+    store: &crate::dal::Store,
+    visual: &PreparedVisual,
+) -> Result<StagedVisual> {
+    if visual.png.len() > MAX_GENERATED_VISUAL_BYTES
+        || visual.payload_sha256 != sha256_hex(&visual.png)
+    {
+        return Err(Error::unprocessable(
+            "invalid_generated_png: Artifact integrity failed",
+        ));
+    }
+    let id = crate::dal::new_id();
+    let fsm_ref = store
+        .fsm
+        .put_bytes(&format!("visuals/{id}.png"), &visual.png)
+        .await?;
+    Ok(StagedVisual {
+        id,
+        fsm_ref,
+        payload_sha256: visual.payload_sha256.clone(),
+        source_id: visual.candidate.source_id.clone(),
+        report_external_ref: visual.report_external_ref.clone(),
+        source_material_sha256: visual.candidate.source_sha256.clone(),
+        source_visual_ref: visual.candidate.visual_ref.clone(),
+        renderer_template: visual.candidate.renderer_template.clone(),
+        renderer_version: visual.candidate.renderer_version,
+    })
+}
+
+pub(crate) struct VisualPlacement<'a> {
+    pub owner: &'a str,
+    pub study: &'a str,
+    pub quiz: &'a str,
+    pub question: &'a str,
+    pub question_version: &'a str,
+    pub quiz_version: &'a str,
+    pub created_at: i64,
+}
+pub(crate) async fn persist_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    visual: &StagedVisual,
+    placement: VisualPlacement<'_>,
+) -> Result<()> {
+    let VisualPlacement {
+        owner,
+        study,
+        quiz,
+        question,
+        question_version,
+        quiz_version,
+        created_at,
+    } = placement;
+    sqlx::query("INSERT INTO question_visuals(id,question_version_id,fsm_ref,mime_type,created_at,owner_id,study_id,quiz_id,question_id,prepared_question_version_id,result_question_version_id,result_quiz_version_id,payload_sha256,generated_source_id,source_material_sha256,source_visual_ref,renderer_template,renderer_version) VALUES($1,$2,$3,'image/png',$4,$5,$6,$7,$8,$2,$2,$9,$10,$11,$12,$13,$14,$15)")
+        .bind(&visual.id).bind(question_version).bind(&visual.fsm_ref).bind(created_at).bind(owner).bind(study).bind(quiz).bind(question).bind(quiz_version).bind(&visual.payload_sha256).bind(&visual.source_id).bind(&visual.source_material_sha256).bind(&visual.source_visual_ref).bind(&visual.renderer_template).bind(i64::from(visual.renderer_version)).execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT INTO question_version_visual_refs(question_version_id,visual_id) VALUES($1,$2)",
+    )
+    .bind(question_version)
+    .bind(&visual.id)
+    .execute(&mut **tx)
+    .await?;
+    if let Some(reference) = &visual.report_external_ref {
+        sqlx::query("INSERT INTO question_visual_report_sources(visual_id,source_id,source_external_ref) VALUES($1,$2,$3)").bind(&visual.id).bind(&visual.source_id).bind(reference).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn compensate(store: &crate::dal::Store, visuals: &[StagedVisual]) {
+    for visual in visuals {
+        // The existing helper checks all live references first (including an
+        // uncertain successful commit) and uses non-forcing scoped FSM cleanup.
+        if crate::domain::cleanup::delete_fsm_or_queue(store, &visual.fsm_ref)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                module = "generation_visuals",
+                "Generated artifact cleanup deferred; reference safety preserved"
+            );
+        }
+    }
 }

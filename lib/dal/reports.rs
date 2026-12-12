@@ -78,6 +78,41 @@ pub struct RenderedVisual {
     pub mime_type: String,
 }
 
+/// The existing Reports FieldInfo meaning, with no model-generated labels/units.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReportSourceField {
+    pub name: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u32>,
+    #[serde(default = "missing_means")]
+    pub missing_means: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denominator_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denominator_text: Option<String>,
+}
+fn missing_means() -> String {
+    "no_data".into()
+}
+
+/// Captured alongside the rows. Metadata is evidence, not layout instructions.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReportVisualContext {
+    pub fields: Vec<ReportSourceField>,
+    pub title: String,
+    pub description: String,
+    pub equation: Option<String>,
+    pub language: String,
+    pub applied_filters: Value,
+    pub visual: Option<Value>,
+}
+
 /// Canonical rows from one bounded Reports dataset response. Dataset metadata is
 /// intentionally excluded from `bytes`; only the published row values are source
 /// material for generation.
@@ -88,6 +123,34 @@ pub struct ReportDatasetMaterial {
     pub row_count: i64,
     pub lineage: ReportLineage,
     pub lineage_sha256: String,
+    pub visual_context: Option<ReportVisualContext>,
+}
+
+impl ReportDatasetMaterial {
+    /// Old rows-only snapshots remain valid evidence of their original lineage,
+    /// but cannot acquire today's unproven labels or a new visual implicitly.
+    pub fn matches_snapshot_lineage(&self, expected: &str) -> bool {
+        self.lineage_sha256 == expected
+            || self.visual_context.is_some()
+                && self
+                    .lineage
+                    .identity_sha256()
+                    .is_ok_and(|hash| hash == expected)
+    }
+    pub fn captured_visual_context(&self, expected: &str) -> Option<&ReportVisualContext> {
+        (self.lineage_sha256 == expected)
+            .then_some(self.visual_context.as_ref())
+            .flatten()
+    }
+    pub fn context_digest(
+        lineage: &ReportLineage,
+        context: &ReportVisualContext,
+    ) -> Result<String> {
+        let value = serde_json::json!({"lineage":lineage.identity_sha256()?,"context":context});
+        Ok(sha256_hex(
+            &serde_json::to_vec(&sort_json_keys(value)).map_err(|_| Error::unavailable())?,
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +212,18 @@ struct DatasetPageBody {
     visibility: String,
     applied_filters: Value,
     lineage: ReportLineage,
+    #[serde(default)]
+    fields: Vec<ReportSourceField>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    equation: Option<String>,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    visual: Option<Value>,
 }
 
 pub trait ReportsClient: Send + Sync {
@@ -523,6 +598,12 @@ impl HttpReports {
                 visibility: page.visibility.clone(),
                 applied_filters: page.applied_filters.clone(),
                 lineage: page.lineage.clone(),
+                fields: page.fields.clone(),
+                title: page.title.clone(),
+                description: page.description.clone(),
+                equation: page.equation.clone(),
+                language: page.language.clone(),
+                visual: page.visual.clone(),
             });
             let valid_lineage = !page.lineage.calculation_id.trim().is_empty()
                 && page.lineage.calculation_version > 0
@@ -542,6 +623,12 @@ impl HttpReports {
                 || !valid_lineage
                 || !page.lineage.same_source_version(&first.lineage)
                 || page.visibility != first.visibility
+                || page.fields != first.fields
+                || page.title != first.title
+                || page.description != first.description
+                || page.equation != first.equation
+                || page.language != first.language
+                || page.visual != first.visual
                 || !is_empty_filter(&page.applied_filters)
                 || !is_empty_filter(&page.lineage.filters)
             {
@@ -575,13 +662,32 @@ impl HttpReports {
                 "report_source_too_large: Dataset exceeds the supported source size",
             ));
         }
+        let visual_context = if first.fields.is_empty() {
+            None
+        } else {
+            Some(ReportVisualContext {
+                fields: first.fields,
+                title: first.title,
+                description: first.description,
+                equation: first.equation,
+                language: first.language,
+                applied_filters: first.applied_filters,
+                visual: first.visual,
+            })
+        };
+        let lineage_sha256 = match visual_context.as_ref() {
+            Some(context) => ReportDatasetMaterial::context_digest(&first.lineage, context)?,
+            None => first.lineage.identity_sha256()?,
+        };
         Ok(ReportDatasetMaterial {
             bytes,
+            visual_context,
+
             is_restricted: first.visibility != "public",
             row_count: i64::try_from(row_count).map_err(|_| {
                 Error::unprocessable("report_source_too_large: Dataset row count is invalid")
             })?,
-            lineage_sha256: first.lineage.identity_sha256()?,
+            lineage_sha256,
             lineage: first.lineage,
         })
     }
