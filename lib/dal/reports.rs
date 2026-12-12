@@ -25,13 +25,26 @@ pub struct ReadableReportDataset {
     pub dataset: Value,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderSource {
+    pub project: String,
+    pub report: String,
+    pub dataset: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateRenderJobInput {
     pub template_id: String,
     pub template_version: i64,
     pub mapping: BTreeMap<String, Vec<String>>,
     pub config: Value,
-    pub rows: Vec<Value>,
+    pub source: RenderSource,
     pub width: i64,
     pub height: i64,
     pub scale: i64,
@@ -178,6 +191,14 @@ pub trait ReportsClient: Send + Sync {
         Box::pin(async { Err(Error::unavailable()) })
     }
 
+    fn get_render_job<'a>(
+        &'a self,
+        _user_id: &'a str,
+        _job_id: &'a str,
+    ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
+        Box::pin(async { Err(Error::unavailable()) })
+    }
+
     fn delete_render_job<'a>(
         &'a self,
         _user_id: &'a str,
@@ -235,7 +256,6 @@ impl ReportsClient for DisabledReports {
 
 pub struct HttpReports {
     base_url: String,
-    service_key: String,
     http: reqwest::Client,
 }
 
@@ -244,18 +264,13 @@ impl HttpReports {
     const MAX_DATASET_ROWS: usize = 5000;
     const DATASET_PAGE_ROWS: usize = 5000;
     const MAX_DATASET_BYTES: usize = 25 * 1024 * 1024;
-    pub fn client(
-        base_url: &str,
-        service_key: &str,
-        http: reqwest::Client,
-    ) -> Arc<dyn ReportsClient> {
+    pub fn client(base_url: &str, http: reqwest::Client) -> Arc<dyn ReportsClient> {
         let base = base_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return Arc::new(DisabledReports);
         }
         Arc::new(Self {
             base_url: base.to_string(),
-            service_key: service_key.trim().to_string(),
             http,
         })
     }
@@ -649,30 +664,58 @@ impl ReportsClient for HttpReports {
         input: &'a CreateRenderJobInput,
     ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
         Box::pin(async move {
-            if self.service_key.is_empty() {
-                return Err(Error::unavailable());
-            }
-            let mut req = self
+            let response = self
                 .http
-                .post(format!("{}/render_jobs", self.base_url))
-                .header("x-uuid", user_id);
-            if !self.service_key.is_empty() {
-                req = req.header("x-reports-service-key", &self.service_key);
-            }
-            let resp = req
+                .post(format!("{}/me/render_jobs", self.base_url))
+                .header("x-uuid", user_id)
                 .json(input)
                 .send()
                 .await
                 .map_err(|_| Error::unavailable())?;
-            if !resp.status().is_success() {
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                return Err(Error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "render_job_limit: Discard an owned render job or wait for its expiry".into(),
+                ));
+            }
+            if !response.status().is_success() {
                 return Err(Error::unavailable());
             }
-            resp.json::<RenderJobDescriptor>()
+            response
+                .json::<RenderJobDescriptor>()
                 .await
                 .map_err(|_| Error::unavailable())
         })
     }
-
+    fn get_render_job<'a>(
+        &'a self,
+        user_id: &'a str,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
+        Box::pin(async move {
+            let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| Error::unavailable())?;
+            url.path_segments_mut()
+                .map_err(|_| Error::unavailable())?
+                .pop_if_empty()
+                .push("me")
+                .push("render_jobs")
+                .push(job_id);
+            let response = self
+                .http
+                .get(url)
+                .header("x-uuid", user_id)
+                .send()
+                .await
+                .map_err(|_| Error::unavailable())?;
+            if !response.status().is_success() {
+                return Err(Error::unavailable());
+            }
+            response
+                .json::<RenderJobDescriptor>()
+                .await
+                .map_err(|_| Error::unavailable())
+        })
+    }
     fn delete_render_job<'a>(
         &'a self,
         user_id: &'a str,
@@ -680,24 +723,29 @@ impl ReportsClient for HttpReports {
         confirmed: bool,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if self.service_key.is_empty() {
-                return Err(Error::unavailable());
-            }
-            let mut req = self
+            let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| Error::unavailable())?;
+            url.path_segments_mut()
+                .map_err(|_| Error::unavailable())?
+                .pop_if_empty()
+                .push("me")
+                .push("render_jobs")
+                .push(job_id);
+            url.query_pairs_mut()
+                .append_pair("confirmed", if confirmed { "true" } else { "false" });
+            let response = self
                 .http
-                .delete(format!(
-                    "{}/render_jobs/{}?confirmed={}",
-                    self.base_url, job_id, confirmed
-                ))
-                .header("x-uuid", user_id);
-            if !self.service_key.is_empty() {
-                req = req.header("x-reports-service-key", &self.service_key);
+                .delete(url)
+                .header("x-uuid", user_id)
+                .send()
+                .await
+                .map_err(|_| Error::unavailable())?;
+            if response.status().is_success()
+                || matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE)
+            {
+                Ok(())
+            } else {
+                Err(Error::unavailable())
             }
-            let resp = req.send().await.map_err(|_| Error::unavailable())?;
-            if !resp.status().is_success() && resp.status() != StatusCode::NOT_FOUND {
-                return Err(Error::unavailable());
-            }
-            Ok(())
         })
     }
 }

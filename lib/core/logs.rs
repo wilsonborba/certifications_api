@@ -269,7 +269,6 @@ mod tests {
             annotations_url: String::new(),
             cortex_url: String::new(),
             reports_url: String::new(),
-            reports_service_key: String::new(),
             gateway_url: String::new(),
             certifications_service_key: "svc-secret-key".into(),
             clamav: Default::default(),
