@@ -1269,7 +1269,7 @@ pub struct PreparedVisualJobResult {
 }
 
 pub enum PreparedVisualJobOutcome {
-    Created(PreparedVisualJobResult),
+    Created(Box<PreparedVisualJobResult>),
     Limited { retry_after_seconds: u64 },
 }
 
@@ -1474,11 +1474,13 @@ pub async fn prepare_question_visual_job(
         return Err(error.into());
     }
 
-    Ok(PreparedVisualJobOutcome::Created(PreparedVisualJobResult {
-        question_id: question_id.to_string(),
-        question_version_id: qv_id,
-        render_job,
-    }))
+    Ok(PreparedVisualJobOutcome::Created(Box::new(
+        PreparedVisualJobResult {
+            question_id: question_id.to_string(),
+            question_version_id: qv_id,
+            render_job,
+        },
+    )))
 }
 
 #[derive(Clone, Debug, Deserialize)]
