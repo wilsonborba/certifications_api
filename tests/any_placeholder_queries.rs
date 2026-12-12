@@ -11,25 +11,8 @@ use certifications_api::{
 use serde_json::json;
 use sqlx::any::AnyPoolOptions;
 
-const POSTGRES_MIGRATIONS: [&str; 17] = [
-    include_str!("../migrations/001_v2_schema.sql"),
-    include_str!("../migrations/002_v2_studies_sources.sql"),
-    include_str!("../migrations/003_v2_generation_events.sql"),
-    include_str!("../migrations/004_v2_authoring_origin.sql"),
-    include_str!("../migrations/005_v2_attempt_activity.sql"),
-    include_str!("../migrations/006_v2_certificates_snapshot.sql"),
-    include_str!("../migrations/007_v2_drop_legacy_waitlist.sql"),
-    include_str!("../migrations/008_v2_quiz_question_provenance.sql"),
-    include_str!("../migrations/009_v2_public_question_search.sql"),
-    include_str!("../migrations/010_v2_source_provenance.sql"),
-    include_str!("../migrations/011_v2_study_prepared_config.sql"),
-    include_str!("../migrations/012_v2_generation_source_snapshot.sql"),
-    include_str!("../migrations/013_v2_generation_source_external_ref.sql"),
-    include_str!("../migrations/014_v2_report_source_snapshot.sql"),
-    include_str!("../migrations/015_v2_one_active_generation_per_owner.sql"),
-    include_str!("../migrations/016_v2_question_visual_jobs.sql"),
-    include_str!("../migrations/017_v2_canonical_question_visuals.sql"),
-];
+#[path = "common/postgres_migrations.rs"]
+mod postgres_migrations;
 
 async fn seed_and_exercise(store: &Store) {
     sqlx::raw_sql(
@@ -215,8 +198,11 @@ async fn affected_dynamic_queries_work_with_postgres_any() {
         .connect(&url)
         .await
         .unwrap();
-    for migration in POSTGRES_MIGRATIONS {
-        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    for (name, migration) in postgres_migrations::all() {
+        sqlx::raw_sql(&migration)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("fixture migration {name} failed: {error}"));
     }
     let mut store = Store::fixture().await;
     store.db.close().await;
