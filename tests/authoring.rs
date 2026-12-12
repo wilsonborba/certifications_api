@@ -139,6 +139,7 @@ impl ReportsClient for MockReports {
     ) -> BoxFuture<'a, CoreResult<ReportDatasetMaterial>> {
         Box::pin(async {
             Ok(ReportDatasetMaterial {
+                visual_context: None,
                 bytes: b"[]".to_vec(),
                 is_restricted: false,
                 row_count: 1,
@@ -3297,10 +3298,16 @@ async fn lifecycle_postgres_migration_retains_legacy_and_serializes_reveal_final
     .execute(&pool)
     .await
     .unwrap();
-    // Current runtime reads the additive semantic projection after the
-    // historical024 assertions are prepared; keep the fixture fully current.
+    // Keep current semantic and generated-visual additive schemas after the
+    // historical024 assertions are prepared; no runtime migration is implied.
     sqlx::raw_sql(include_str!(
         "../migrations/025_v2_public_question_embeddings.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/026_v2_generated_visual_provenance.sql"
     ))
     .execute(&pool)
     .await
