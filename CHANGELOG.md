@@ -156,6 +156,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(shared)* Drop legacy local plans/waitlist/tickets tables in favor of central api_for_apps (#28, #34) ([`a1ba25c`](https://github.com/wilsonborba/certifications_api/commit/a1ba25cc762a293b51fdc2e31480c63897ebb7bb))
 - *(studies)* Bundle history filter arguments ([`b0d7626`](https://github.com/wilsonborba/certifications_api/commit/b0d7626f242ee6ccbbc5b9280387b6bb6d88c1c6))
 - *(studies)* Integrate shared history filter parameters ([`c6ae716`](https://github.com/wilsonborba/certifications_api/commit/c6ae71696f50154f88147f625ca427ea62d982f0))
+- *(visuals)* Bound the prepared outcome stack size (#54) ([`7b7e0c9`](https://github.com/wilsonborba/certifications_api/commit/7b7e0c9bc2de1d72084b8091aac3f7e17fb86205))
 
 ### 📚 Documentation
 
@@ -179,6 +180,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(changelog)* Record release stream integrity check ([`58599f2`](https://github.com/wilsonborba/certifications_api/commit/58599f26b334b3a72dbfddf63a93f5a50c2b06c3))
 - *(changelog)* Record consolidated v2 readiness candidate ([`fa2b799`](https://github.com/wilsonborba/certifications_api/commit/fa2b799d2c59a366a9db53f932fa96593c1e92bc))
 - *(changelog)* Record owner-authorized visual rendering ([`78b0b3c`](https://github.com/wilsonborba/certifications_api/commit/78b0b3c7fa32f8149e7ecb41f157f99d2d6f49dd))
+- *(changelog)* Record visual source provenance and live rechecks ([`0ef5d8c`](https://github.com/wilsonborba/certifications_api/commit/0ef5d8ca70b7bb7ab468ef865022a15a55bccc22))
 
 ### 🎨 Styling
 
