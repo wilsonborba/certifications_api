@@ -1,4 +1,6 @@
 //! Real SQL workflow with local HTTP doubles for the published upstream contracts.
+#[path = "common/postgres_migrations.rs"]
+mod postgres_migrations;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -195,16 +197,11 @@ async fn workflow(postgres: Option<String>) {
                 .await
                 .unwrap();
         assert_eq!(tables, 0);
-        for name in std::fs::read_dir("migrations")
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "sql"))
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            sqlx::raw_sql(&std::fs::read_to_string(name).unwrap())
+        for (name, migration) in postgres_migrations::all() {
+            sqlx::raw_sql(&migration)
                 .execute(&db)
                 .await
-                .unwrap();
+                .unwrap_or_else(|error| panic!("fixture migration {name} failed: {error}"));
         }
         db.close().await;
         Store::connect(&settings(&base, url)).await.unwrap()
