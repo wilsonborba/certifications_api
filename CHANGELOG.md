@@ -5,12 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.2.1] - 2026-12-12
+## [2.2.1] - 2026-12-13
 
 ### Source-grounded question visuals
 
 - Prepare bounded, neutral chart/table/relation PNG candidates from verified visible source rows, retaining labels, units, provenance and exact snapshot identity. Preserve text-only questions when no safe useful visual is available.
 - Accept only exact server-offered visual references in the existing Thalis generation turn; model-provided values, styles and external URLs cannot enter question visuals.
+
+- Persist immutable generated PNGs with numbered migration `026_v2_generated_visual_provenance.sql`; retain unknown historical provenance as NULL and preserve existing learner/archive routes.
+- Capture Reports field/visual semantics with new snapshots and recheck permission, rows and meaning before artifact persistence. Legacy rows-only sources remain text-only.
+
+### Authoring
+
+- Retain the chosen manual study title in new quiz versions and saved history, preserving prior custom titles and immutable old snapshots.
 
 ## [2.2.0] - 2026-12-12
 

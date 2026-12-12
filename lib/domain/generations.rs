@@ -1180,13 +1180,12 @@ async fn process_job_with_worker_connection(
                     && (mime_type == "text/csv"
                         || source.filename.to_ascii_lowercase().ends_with(".csv")))
                     || supplied.starts_with(b"|"))
+                && let Some(mut grounded) = GroundedSource::from_table_text(&source_id, &supplied)
             {
-                if let Some(mut grounded) = GroundedSource::from_table_text(&source_id, &supplied) {
-                    grounded.context["original_source_sha256"] = json!(sha256);
-                    grounded.context["selection_kind"] = json!(selection_kind);
-                    grounded.context["selection_spec"] = json!(selection_spec);
-                    grounded_sources.push(grounded);
-                }
+                grounded.context["original_source_sha256"] = json!(sha256);
+                grounded.context["selection_kind"] = json!(selection_kind);
+                grounded.context["selection_spec"] = json!(selection_spec);
+                grounded_sources.push(grounded);
             }
             sources.push(GenerationSource {
                 source_id: source_id.clone(),
