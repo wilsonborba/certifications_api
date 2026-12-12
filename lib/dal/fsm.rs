@@ -1,4 +1,6 @@
 use crate::core::{Error, Result};
+use axum::body::Bytes;
+use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -12,7 +14,17 @@ use std::{
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+
 pub trait FsmClient: Send + Sync {
+    fn stream_bytes<'a>(&'a self, ref_key: &'a str) -> BoxFuture<'a, Result<ByteStream>> {
+        Box::pin(async move {
+            let bytes = self.get_bytes_bounded(ref_key, 512 * 1024 * 1024).await?;
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(Bytes::from(bytes)) },
+            )) as ByteStream)
+        })
+    }
     fn put_bytes<'a>(&'a self, ref_key: &'a str, bytes: &'a [u8]) -> BoxFuture<'a, Result<String>>;
     fn get_bytes<'a>(&'a self, ref_key: &'a str) -> BoxFuture<'a, Result<Vec<u8>>>;
     fn get_bytes_bounded<'a>(
@@ -131,6 +143,28 @@ impl HttpFsm {
 }
 
 impl FsmClient for HttpFsm {
+    fn stream_bytes<'a>(&'a self, ref_key: &'a str) -> BoxFuture<'a, Result<ByteStream>> {
+        Box::pin(async move {
+            let mut request = self
+                .http
+                .get(format!("{}/files/{}", self.base_url, ref_key));
+            if !self.api_key.is_empty() {
+                request = request.header("x-fsm-key", &self.api_key);
+            }
+            let response = request.send().await.map_err(|_| Error::unavailable())?;
+            if response.status() == axum::http::StatusCode::NOT_FOUND {
+                return Err(Error::missing());
+            }
+            if !response.status().is_success() {
+                return Err(Error::unavailable());
+            }
+            Ok(Box::pin(
+                response
+                    .bytes_stream()
+                    .map(|chunk| chunk.map_err(|_| Error::unavailable())),
+            ) as ByteStream)
+        })
+    }
     fn put_bytes<'a>(&'a self, ref_key: &'a str, bytes: &'a [u8]) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             let mut req = self

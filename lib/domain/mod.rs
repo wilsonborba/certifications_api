@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod app_releases;
 pub mod attempts;
 pub mod auth;
 pub mod authoring;
