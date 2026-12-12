@@ -8,9 +8,9 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
-    routing::{get, patch, post},
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,7 +36,9 @@ pub fn routes() -> Router<App> {
         )
         .route(
             "/studies/{study_id}/questions/{question_id}",
-            patch(update_question).delete(remove_question),
+            get(get_question_for_edit)
+                .patch(update_question)
+                .delete(remove_question),
         )
         .route(
             "/studies/{study_id}/questions/{question_id}/visual_jobs",
@@ -56,13 +58,39 @@ pub fn routes() -> Router<App> {
         )
 }
 
+#[derive(Deserialize)]
+struct QuestionListQuery {
+    view: Option<String>,
+}
+
 async fn list_questions(
     State(app): State<App>,
     SessionUser(caller): SessionUser,
     Path(study_id): Path<String>,
+    Query(query): Query<QuestionListQuery>,
 ) -> Result<Json<Value>> {
+    if query.view.as_deref().is_some_and(|view| view != "preview") {
+        return Err(crate::core::Error::unprocessable(
+            "invalid_question_view: Unsupported question view",
+        ));
+    }
     let items = authoring::list_study_questions(&app.store, &caller, &study_id).await?;
+    if query.view.as_deref() == Some("preview") {
+        let items: Vec<authoring::AuthorQuestionPreview> =
+            items.into_iter().map(Into::into).collect();
+        return Ok(Json(json!({ "items": items })));
+    }
     Ok(Json(json!({ "items": items })))
+}
+
+async fn get_question_for_edit(
+    State(app): State<App>,
+    SessionUser(caller): SessionUser,
+    Path((study_id, question_id)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    let item = authoring::get_study_question_for_edit(&app.store, &caller, &study_id, &question_id)
+        .await?;
+    Ok(Json(json!(item)))
 }
 
 async fn create_question(
