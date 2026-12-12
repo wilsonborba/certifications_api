@@ -39,7 +39,7 @@ use std::sync::{
 use tokio::sync::{Barrier, Notify};
 use tower::ServiceExt;
 
-const POSTGRES_MIGRATIONS: [&str; 22] = [
+const POSTGRES_MIGRATIONS: [&str; 23] = [
     include_str!("../migrations/001_v2_schema.sql"),
     include_str!("../migrations/002_v2_studies_sources.sql"),
     include_str!("../migrations/003_v2_generation_events.sql"),
@@ -62,6 +62,7 @@ const POSTGRES_MIGRATIONS: [&str; 22] = [
     include_str!("../migrations/020_v2_visual_report_provenance.sql"),
     include_str!("../migrations/021_v2_generation_launch_intent.sql"),
     include_str!("../migrations/022_v2_manual_study_lifecycle.sql"),
+    include_str!("../migrations/023_v2_generation_provider_outcomes.sql"),
 ];
 
 struct CortexGate {
@@ -332,6 +333,7 @@ impl CortexClient for MockCortex {
             };
             let prompt = format!("{base_prompt}{}", self.prompt_suffix.lock().unwrap());
             Ok(GenerationResult {
+                output_error: None,
                 questions: vec![GeneratedQuestion {
                     prompt,
                     alternatives: vec![
@@ -372,19 +374,25 @@ impl CortexClient for MockCortex {
         _owner_id: &'a str,
         _language: &'a str,
         questions: &'a [GeneratedQuestion],
-    ) -> BoxFuture<'a, CoreResult<Vec<GeneratedQuestion>>> {
+    ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
         Box::pin(async move {
-            Ok(questions
-                .iter()
-                .map(|q| GeneratedQuestion {
-                    prompt: q.prompt.replace("细胞", "").trim().to_string(),
-                    alternatives: q.alternatives.clone(),
-                    correct_id: q.correct_id.clone(),
-                    explanation: q.explanation.clone(),
-                    source_id: q.source_id.clone(),
-                    citation_ref: q.citation_ref.clone(),
-                })
-                .collect())
+            Ok(GenerationResult {
+                output_error: None,
+                session_id: "correction-session".into(),
+                output_id: "correction-output".into(),
+                status: "done".into(),
+                questions: questions
+                    .iter()
+                    .map(|q| GeneratedQuestion {
+                        prompt: q.prompt.replace("细胞", "").trim().to_string(),
+                        alternatives: q.alternatives.clone(),
+                        correct_id: q.correct_id.clone(),
+                        explanation: q.explanation.clone(),
+                        source_id: q.source_id.clone(),
+                        citation_ref: q.citation_ref.clone(),
+                    })
+                    .collect(),
+            })
         })
     }
     fn fetch_timing_averages<'a>(
@@ -2334,4 +2342,230 @@ async fn postgres_queue_worker_recovery_is_serialized_and_safe() {
     assert_eq!(cortex.calls.load(Ordering::SeqCst), 2);
     store_a.db.close().await;
     store_b.db.close().await;
+}
+
+#[derive(Clone)]
+struct EnvelopeFixture {
+    source_id: Arc<Mutex<String>>,
+    calls: Arc<AtomicUsize>,
+    mode: &'static str,
+    selected_models: Arc<Mutex<Vec<String>>>,
+}
+
+async fn envelope_chat(
+    axum::extract::State(state): axum::extract::State<EnvelopeFixture>,
+    axum::Json(request): axum::Json<Value>,
+) -> (StatusCode, axum::Json<Value>) {
+    let call_index = state.calls.fetch_add(1, Ordering::SeqCst);
+    // Deliberately hostile service default: callers must pin the supported ID.
+    let model = request["model_id"].as_str().unwrap_or("bonsai25-default");
+    state
+        .selected_models
+        .lock()
+        .unwrap()
+        .push(model.to_string());
+    assert_eq!(model, "cortex-t0");
+    if state.mode == "unavailable" {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"error":"unavailable"})),
+        );
+    }
+    let correction = state.mode.starts_with("correction") && call_index > 0;
+    let status = if (correction && state.mode == "correction_failed") || state.mode == "failed" {
+        "failed"
+    } else {
+        "done"
+    };
+    let text = if state.mode.starts_with("correction") && !correction {
+        json!([{
+            "prompt":"อะไรคือ ATP 细胞", "alternatives":[{"id":"a","text":"พลังงาน"},{"id":"b","text":"น้ำ"}],
+            "correct_id":"a", "explanation":"ใช้ในเซลล์", "source_id":*state.source_id.lock().unwrap(), "citation_ref":"p.1"
+        }]).to_string()
+    } else {
+        // A deliberately private synthetic marker must never reach events/logs.
+        "PRIVATE_FIXTURE_OUTPUT_NOT_A_QUESTION_ARRAY".to_string()
+    };
+    (
+        StatusCode::CREATED,
+        axum::Json(json!({"data":{
+            "session_id":if correction {"correction-session"}else{"generation-session"},
+            "output_id":if correction {"correction-output"}else{"generation-output"},
+            "status":status,"text":text,
+        }})),
+    )
+}
+
+#[tokio::test]
+async fn real_envelopes_preserve_terminal_correlation_without_replaying_unusable_output() {
+    for mode in [
+        "invalid",
+        "failed",
+        "correction_invalid",
+        "correction_failed",
+        "unavailable",
+    ] {
+        let fixture = EnvelopeFixture {
+            source_id: Arc::new(Mutex::new(String::new())),
+            calls: Arc::new(AtomicUsize::new(0)),
+            mode,
+            selected_models: Arc::new(Mutex::new(Vec::new())),
+        };
+        let upstream = Router::new()
+            .route("/chats", axum::routing::post(envelope_chat))
+            .route(
+                "/files",
+                axum::routing::post(|| async {
+                    axum::Json(json!({"data":{"file_id":"fixture-file"}}))
+                }),
+            )
+            .with_state(fixture.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let mut store = Store::fixture().await;
+        store.cortex = certifications_api::dal::cortex::HttpCortex::client(
+            &format!("http://{address}"),
+            reqwest::Client::new(),
+        );
+        let app = presentation::router(App {
+            store: store.clone(),
+            settings: test_settings(),
+            quotas: QuotaCache::default(),
+            signatures: Default::default(),
+        });
+        let (_, study) = call(
+            &app,
+            "POST",
+            "/studies",
+            Some("u1"),
+            Some(json!({"title":"Isolated envelope test"})),
+        )
+        .await;
+        let study_id = study["id"].as_str().unwrap();
+        let (_, source) = call(&app,"POST",&format!("/studies/{study_id}/sources"),Some("u1"),
+            Some(json!({"filename":"fixture.txt","mime_type":"text/plain","content_text":"Synthetic fixture source."}))).await;
+        *fixture.source_id.lock().unwrap() = source["id"].as_str().unwrap().to_string();
+        let (_, job) = call(
+            &app,
+            "POST",
+            &format!("/studies/{study_id}/generations"),
+            Some("u1"),
+            Some(json!({"language":"th","count":1})),
+        )
+        .await;
+        let job_id = job["id"].as_str().unwrap();
+        let worker = tokio::spawn(generations::run_queue_worker(store.clone()));
+        let failed = wait_for_job_status(&app, job_id, "failed").await;
+        let expected = if mode == "unavailable" {
+            "cortex_outcome_unknown"
+        } else if mode.ends_with("failed") {
+            "cortex_failed"
+        } else {
+            "invalid_cortex_output"
+        };
+        assert_eq!(failed["error_code"], expected, "{mode}");
+        assert_eq!(failed["saved_count"], 0);
+        assert!(failed["quiz_id"].is_null());
+        let row = sqlx::query(
+            "SELECT cortex_session_id,cortex_output_id,cortex_status,
+            cortex_correction_session_id,cortex_correction_output_id,cortex_correction_status
+            FROM generation_jobs WHERE id=$1",
+        )
+        .bind(job_id)
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+        if mode == "unavailable" {
+            assert_eq!(row.get::<String, _>("cortex_session_id"), "");
+        } else {
+            assert_eq!(
+                row.get::<String, _>("cortex_session_id"),
+                "generation-session"
+            );
+            assert_eq!(
+                row.get::<String, _>("cortex_output_id"),
+                "generation-output"
+            );
+            assert_eq!(
+                row.get::<String, _>("cortex_status"),
+                if mode == "failed" { "failed" } else { "done" }
+            );
+        }
+        if mode.starts_with("correction") {
+            assert_eq!(
+                row.get::<String, _>("cortex_correction_session_id"),
+                "correction-session"
+            );
+            assert_eq!(
+                row.get::<String, _>("cortex_correction_output_id"),
+                "correction-output"
+            );
+            assert_eq!(
+                row.get::<String, _>("cortex_correction_status"),
+                if mode == "correction_failed" {
+                    "failed"
+                } else {
+                    "done"
+                }
+            );
+        }
+        let caller = CallerIdentity {
+            user_id: "u1".into(),
+            access_level: 3,
+            display_name: None,
+        };
+        let calls = fixture.calls.load(Ordering::SeqCst);
+        let _ = generations::process_job(&store, &caller, job_id).await;
+        assert!(
+            generations::resume_generation(&store, &caller, job_id)
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), calls);
+        assert_eq!(calls, if mode.starts_with("correction") { 2 } else { 1 });
+        assert!(
+            fixture
+                .selected_models
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|model| model == "cortex-t0")
+        );
+        let quiz_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quizzes WHERE study_id=$1")
+            .bind(study_id)
+            .fetch_one(&store.db)
+            .await
+            .unwrap();
+        assert_eq!(quiz_count, 0);
+        let events: Vec<String> =
+            sqlx::query_scalar("SELECT message FROM generation_events WHERE job_id=$1")
+                .bind(job_id)
+                .fetch_all(&store.db)
+                .await
+                .unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|message| !message.contains("PRIVATE_FIXTURE_OUTPUT"))
+        );
+        worker.abort();
+        let _ = worker.await;
+        if mode != "unavailable" {
+            // Simulate interruption after correlation/classification commit and before terminal transition.
+            sqlx::query("UPDATE generation_jobs SET status='running',finished_at=NULL WHERE id=$1")
+                .bind(job_id)
+                .execute(&store.db)
+                .await
+                .unwrap();
+            let recovered = tokio::spawn(generations::run_queue_worker(store.clone()));
+            let state = wait_for_job_status(&app, job_id, "failed").await;
+            assert_eq!(state["error_code"], expected);
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), calls);
+            recovered.abort();
+            let _ = recovered.await;
+        }
+        upstream.abort();
+        let _ = upstream.await;
+    }
 }
