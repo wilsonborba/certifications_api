@@ -594,7 +594,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
         .fetch_one(&store.db)
         .await
         .unwrap();
-    let (st, old_attempt) = call(
+    let (st, _) = call(
         &app,
         "POST",
         &format!("/quizzes/{old_quiz_id}/attempts"),
@@ -603,8 +603,11 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let old_attempt_id = old_attempt["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "Drafts cannot be taken before explicit finalization"
+    );
 
     // Stage 2a: Decoded dimension mismatch rejected with 422 (100x100 vs expected 1600x960).
     let bad_png = make_test_png(100, 100);
@@ -722,11 +725,6 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
     assert_eq!(headers.get("content-type").unwrap(), "image/png");
     assert_eq!(headers.get("cache-control").unwrap(), "no-store");
     assert!(!body_bytes.is_empty());
-    let old_attempt_visual_path =
-        format!("/attempts/{old_attempt_id}/question_versions/{qv_id}/visuals/{vis_id}");
-    let (st, _, _) = call_raw(&app, "GET", &old_attempt_visual_path, "author-1", None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-
     // Stage 3b: Unauthorized caller receives FORBIDDEN.
     let (st, _, _) = call_raw(
         &app,
@@ -839,6 +837,26 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
     );
     assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM quiz_versions WHERE quiz_id = (SELECT quiz_id FROM studies WHERE id = $1)").bind(&sid).fetch_one(&store.db).await.unwrap(), before_replay_quiz_versions);
 
+    // Finish once all accepted draft text/visual writes are complete.
+    let (_, draft_detail) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}"),
+        "author-1",
+        None,
+        None,
+    )
+    .await;
+    let (status, finished) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/finalization"),
+        "author-1",
+        None,
+        Some(json!({"expected_quiz_version_id":draft_detail["study"]["quiz_version_id"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
     // Attempts expose only safe visual metadata and use the exact pinned question version for PNG reads.
     let active_quiz_id: String = sqlx::query_scalar("SELECT quiz_id FROM studies WHERE id = $1")
         .bind(&sid)
@@ -982,7 +1000,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
-    // Admin overrides quiz and question origin.
+    // Finalized quiz metadata cannot be changed even by this legacy admin operation.
     let (st, _) = call(
         &app,
         "PATCH",
@@ -992,14 +1010,14 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
         Some(json!({ "origin": "generated_with_cortex", "apply_to_questions": true })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::CONFLICT);
 
     let row = sqlx::query("SELECT origin FROM quizzes WHERE id = $1")
         .bind(&quiz_id)
         .fetch_one(&store.db)
         .await
         .unwrap();
-    assert_eq!(row.get::<String, _>("origin"), "generated_with_cortex");
+    assert_eq!(row.get::<String, _>("origin"), "supplied_by_creator");
 
     // Removing membership from study quiz never deletes question_versions.
     let (st, _) = call(
@@ -1011,7 +1029,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(st, StatusCode::CONFLICT);
 
     let ver_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM question_versions WHERE question_id = $1")
@@ -2886,8 +2904,8 @@ async fn neutral_preview_single_edit_and_learner_projections_strip_legacy_answer
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(current["version_id"], version);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(current.to_string().contains("quiz_not_editable"));
     let (status, changed) = call(
         &app,
         "PATCH",
@@ -2897,8 +2915,8 @@ async fn neutral_preview_single_edit_and_learner_projections_strip_legacy_answer
         Some(json!({"expected_version_id":version,"prompt":"An explicit owner edit"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_ne!(changed["version_id"], version);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(changed.to_string().contains("quiz_not_editable"));
     let (status, _) = call(
         &app,
         "PATCH",
@@ -2914,4 +2932,867 @@ async fn neutral_preview_single_edit_and_learner_projections_strip_legacy_answer
         true,
         "Read projection never rewrites canonical historical documents"
     );
+}
+
+#[tokio::test]
+async fn draft_finalization_reveal_and_blind_reuse_keep_distinct_authority() {
+    let (app, store, _) = setup_app().await;
+    let (_, source) = call(
+        &app,
+        "POST",
+        "/studies",
+        "source-owner",
+        None,
+        Some(json!({"title":"Source"})),
+    )
+    .await;
+    let source_id = source["id"].as_str().unwrap();
+    let body = json!({"language":"en","prompt":"How many sides has a square?","alternatives":[{"id":"a","text":"Four"},{"id":"b","text":"Five"}],"correct_id":"a","explanation":"A square has four sides."});
+    let (status, question) = call(
+        &app,
+        "POST",
+        &format!("/studies/{source_id}/questions"),
+        "source-owner",
+        None,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{question}");
+    let (_, source_detail) = call(
+        &app,
+        "GET",
+        &format!("/studies/{source_id}"),
+        "source-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(source_detail["study"]["quiz_lifecycle"], "draft");
+    assert_eq!(source_detail["study"]["answer_knowledge_known"], true);
+    let source_quiz = source_detail["study"]["quiz_id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/quizzes/{source_quiz}/attempts"),
+            "source-owner",
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, published) = call(
+        &app,
+        "POST",
+        &format!("/studies/{source_id}/publication"),
+        "source-owner",
+        None,
+        Some(json!({"title":"Source public"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{published}");
+    let (_, target) = call(
+        &app,
+        "POST",
+        "/studies",
+        "blind-owner",
+        None,
+        Some(json!({"title":"Blind draft"})),
+    )
+    .await;
+    let target_id = target["id"].as_str().unwrap();
+    let (status, reused) = call(
+        &app,
+        "POST",
+        &format!("/studies/{target_id}/questions/reuse"),
+        "blind-owner",
+        None,
+        Some(json!({"question_version_ids":[question["version_id"]]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reused}");
+    let quiz = reused["quiz_id"].as_str().unwrap();
+    let version = reused["quiz_version_id"].as_str().unwrap();
+    let (_, detail) = call(
+        &app,
+        "GET",
+        &format!("/studies/{target_id}"),
+        "blind-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(detail["study"]["quiz_lifecycle"], "draft");
+    assert_eq!(detail["study"]["answer_knowledge_known"], false);
+    let (status, preview) = call(
+        &app,
+        "GET",
+        &format!("/studies/{target_id}/questions?view=preview"),
+        "blind-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview["items"][0].get("correct_id").is_none());
+    assert!(preview["items"][0].get("explanation").is_none());
+    let qid = question["id"].as_str().unwrap();
+    let full = format!("/studies/{target_id}/questions/{qid}");
+    assert_eq!(
+        call(&app, "GET", &full, "blind-owner", None, None).await.0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let reveal = format!("{full}/answer-reveal");
+    assert_eq!(call(&app,"POST",&reveal,"blind-owner",None,Some(json!({"expected_version_id":question["version_id"],"acknowledge_practice_only":false}))).await.0,StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &reveal,
+            "blind-owner",
+            None,
+            Some(json!({"expected_version_id":"stale","acknowledge_practice_only":true}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM quiz_answer_knowledge WHERE actor_id='blind-owner'",
+    )
+    .fetch_one(&store.db)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    let (status, revealed) = call(
+        &app,
+        "POST",
+        &reveal,
+        "blind-owner",
+        None,
+        Some(
+            json!({"expected_version_id":question["version_id"],"acknowledge_practice_only":true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revealed}");
+    assert_eq!(revealed["correct_id"], "a");
+    let (_, copied) = call(
+        &app,
+        "POST",
+        "/studies",
+        "blind-owner",
+        None,
+        Some(json!({"title":"Exact known version reuse"})),
+    )
+    .await;
+    let copied_id = copied["id"].as_str().unwrap();
+    let (status, copied_membership) = call(
+        &app,
+        "POST",
+        &format!("/studies/{copied_id}/questions/reuse"),
+        "blind-owner",
+        None,
+        Some(json!({"question_version_ids":[question["version_id"]]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{copied_membership}");
+    let (_, copied_detail) = call(
+        &app,
+        "GET",
+        &format!("/studies/{copied_id}"),
+        "blind-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        copied_detail["study"]["answer_knowledge_known"], true,
+        "copying an explicitly revealed immutable version must not reset practice-only knowledge"
+    );
+    let (_, other) = call(
+        &app,
+        "POST",
+        "/studies",
+        "clean-other",
+        None,
+        Some(json!({"title":"Other actor blind reuse"})),
+    )
+    .await;
+    let other = other["id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{other}/questions/reuse"),
+            "clean-other",
+            None,
+            Some(json!({"question_version_ids":[question["version_id"]]}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, other_detail) = call(
+        &app,
+        "GET",
+        &format!("/studies/{other}"),
+        "clean-other",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(other_detail["study"]["answer_knowledge_known"], false);
+
+    assert_eq!(
+        call(&app, "GET", &full, "blind-owner", None, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "GET", &full, "other-owner", None, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{target_id}/finalization"),
+            "blind-owner",
+            None,
+            Some(json!({"expected_quiz_version_id":"stale"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, finished) = call(
+        &app,
+        "POST",
+        &format!("/studies/{target_id}/finalization"),
+        "blind-owner",
+        None,
+        Some(json!({"expected_quiz_version_id":version})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    assert_eq!(finished["quiz_lifecycle"], "active");
+    assert_eq!(finished["visibility"], "private");
+    assert_eq!(finished["answer_knowledge_known"], true);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{target_id}/questions"),
+            "blind-owner",
+            None,
+            Some(body)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{target_id}/questions/reuse"),
+            "blind-owner",
+            None,
+            Some(json!({"question_version_ids":[question["version_id"]]}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{target_id}/publication"),
+            "blind-owner",
+            None,
+            Some(json!({"title":"Changed"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, publication) = call(
+        &app,
+        "POST",
+        &format!("/studies/{target_id}/publication"),
+        "blind-owner",
+        None,
+        Some(json!({"expected_quiz_version_id":version})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{publication}");
+    assert_eq!(publication["id"], quiz);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{target_id}/draft-adoption"),
+            "blind-owner",
+            None,
+            Some(json!({"expected_quiz_version_id":version}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[path = "common/postgres_migrations.rs"]
+mod lifecycle_postgres_migrations;
+
+#[tokio::test]
+#[ignore = "requires the isolated PostgreSQL lifecycle fixture"]
+async fn lifecycle_postgres_migration_retains_legacy_and_serializes_reveal_finalize() {
+    let url = std::env::var("CERTIFICATIONS_TEST_DATABASE_URL").expect("isolated fixture URL");
+    let options = url.parse::<sqlx::any::AnyConnectOptions>().unwrap();
+    assert_eq!(options.database_url.scheme(), "postgresql");
+    assert_eq!(options.database_url.host_str(), Some("localhost"));
+    assert_eq!(options.database_url.path(), "/certifications_api_test");
+    assert_eq!(options.database_url.username(), "certifications_api_app");
+    assert!(options.database_url.password().is_none());
+    assert!(
+        options
+            .database_url
+            .query_pairs()
+            .any(|(k, v)| k == "host" && v == "/run/user/1000/cert-life-pg")
+    );
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::any::AnyPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .unwrap();
+    for (name, migration) in lifecycle_postgres_migrations::all() {
+        if name.starts_with("024_") {
+            break;
+        }
+        sqlx::raw_sql(&migration)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("migration {name}: {error}"));
+    }
+    sqlx::raw_sql("INSERT INTO schema_versions(schema_name,version,status,description,created_at,published_at) VALUES('question-v2',1,'published','Isolated historical fixture',1,1);
+      INSERT INTO studies(id,owner_id,title,description,source_origin,status,quiz_id,created_at,updated_at) VALUES('old-study','old-owner','Old retained','','direct','active','old-quiz',1,1),('withdrawn-study','source-owner','Withdrawn','','direct','active','withdrawn-quiz',1,1),('reuse-study','reuse-owner','Reuse','','direct','active','reuse-quiz',1,1);
+      INSERT INTO quizzes(id,owner_id,study_id,visibility,origin,active_version_id,created_at,updated_at) VALUES('old-quiz','old-owner','old-study','private','generated_with_cortex','old-version',1,1),('withdrawn-quiz','source-owner','withdrawn-study','private','supplied_by_creator','withdrawn-version',1,1),('reuse-quiz','reuse-owner','reuse-study','private','supplied_by_creator','reuse-version',1,1);
+      INSERT INTO quiz_versions(id,quiz_id,version_num,title,created_at) VALUES('old-version','old-quiz',1,'Old quiz',1),('withdrawn-version','withdrawn-quiz',1,'Withdrawn',1),('reuse-version','reuse-quiz',1,'Reused',1);
+      INSERT INTO questions(id,owner_id,origin,created_at) VALUES('old-question','old-owner','generated_with_cortex',1),('source-question','source-owner','supplied_by_creator',1);
+      INSERT INTO question_versions(id,question_id,version_num,language,schema_name,schema_version,couch_doc_id,created_at) VALUES('old-qv','old-question',1,'en','question-v2',1,'old-doc',1),('source-qv','source-question',1,'en','question-v2',1,'source-doc',1);
+      INSERT INTO quiz_version_questions(quiz_version_id,position,question_version_id,source_scope,origin_quiz_id,origin_quiz_version_id) VALUES('old-version',0,'old-qv','unclassified',NULL,NULL),('withdrawn-version',0,'source-qv','unclassified',NULL,NULL),('reuse-version',0,'source-qv','reused_public_question_version','withdrawn-quiz','withdrawn-version');").execute(&pool).await.unwrap();
+    // Simulate a legacy administrative relabel: it is not proof of typed keys.
+    sqlx::query("UPDATE questions SET origin='supplied_by_creator' WHERE id='old-question'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/024_v2_quiz_lifecycle_answer_knowledge.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows = sqlx::query("SELECT id,lifecycle_status,finalized_at FROM quizzes ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0].get::<String, _>("lifecycle_status"),
+        "legacy_unclassified"
+    );
+    assert_eq!(rows[2].get::<String, _>("lifecycle_status"), "active");
+    assert!(
+        rows.iter()
+            .all(|r| r.get::<Option<i64>, _>("finalized_at").is_none())
+    );
+    let historical_proofs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM question_answer_knowledge")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        historical_proofs, 0,
+        "mutable legacy labels must not create irreversible version evidence"
+    );
+    let legacy_policy: i64 =
+        sqlx::query_scalar("SELECT legacy_creator_policy FROM quizzes WHERE id='withdrawn-quiz'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        legacy_policy, 1,
+        "preserve prior policy without mislabeling it disclosure"
+    );
+    let mut store = Store::fixture().await;
+    store.db.close().await;
+    store.db = pool.clone();
+    assert!(store.postgres(), "must execute real PostgreSQL FOR UPDATE");
+    store.docs.put_immutable("old-doc",&json!({"prompt":"Safe fixture","alternatives":[{"id":"a","text":"One"},{"id":"b","text":"Two"}],"correct_id":"a","explanation":"Fixture only","citation_ref":"","visual_ids":[]})).await.unwrap();
+    let app = presentation::router(App {
+        store: store.clone(),
+        settings: test_settings(),
+        quotas: QuotaCache::default(),
+        signatures: Default::default(),
+    });
+    let (status, detail) = call(&app, "GET", "/studies/old-study", "old-owner", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["study"]["can_edit"], false);
+    assert_eq!(detail["study"]["can_adopt_draft"], true);
+    assert_eq!(detail["study"]["answer_knowledge_known"], false);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/studies/old-study/draft-adoption",
+            "other",
+            None,
+            Some(json!({"expected_quiz_version_id":"old-version"}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/studies/old-study/draft-adoption",
+            "old-owner",
+            None,
+            Some(json!({"expected_quiz_version_id":"old-version"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM quizzes WHERE id='old-quiz' FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let reveal_app = app.clone();
+    let reveal = tokio::spawn(async move {
+        call(
+            &reveal_app,
+            "POST",
+            "/studies/old-study/questions/old-question/answer-reveal",
+            "old-owner",
+            None,
+            Some(json!({"expected_version_id":"old-qv","acknowledge_practice_only":true})),
+        )
+        .await
+    });
+    let final_app = app.clone();
+    let finish = tokio::spawn(async move {
+        call(
+            &final_app,
+            "POST",
+            "/studies/old-study/finalization",
+            "old-owner",
+            None,
+            Some(json!({"expected_quiz_version_id":"old-version"})),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !reveal.is_finished() && !finish.is_finished(),
+        "both operations must wait on the actual quiz row lock"
+    );
+    held.commit().await.unwrap();
+    let (reveal_status, _) = reveal.await.unwrap();
+    assert!(matches!(
+        reveal_status,
+        StatusCode::OK | StatusCode::CONFLICT
+    ));
+    assert_eq!(finish.await.unwrap().0, StatusCode::OK);
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM quiz_answer_knowledge WHERE actor_id='old-owner' AND quiz_id='old-quiz'").fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        count,
+        if reveal_status == StatusCode::OK {
+            1
+        } else {
+            0
+        },
+        "key response and durable knowledge must agree"
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/studies/old-study/draft-adoption",
+            "old-owner",
+            None,
+            Some(json!({"expected_quiz_version_id":"old-version"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (_, detail) = call(&app, "GET", "/studies/old-study", "old-owner", None, None).await;
+    assert_eq!(detail["study"]["quiz_version_id"], "old-version");
+    assert_eq!(detail["study"]["quiz_lifecycle"], "active");
+    assert_eq!(detail["study"]["can_edit"], false);
+    sqlx::raw_sql("INSERT INTO question_answer_knowledge(actor_id,question_version_id,recorded_at,reason) VALUES('exact-owner','old-qv',42,'explicit_reveal');
+      INSERT INTO question_versions(id,question_id,version_num,language,schema_name,schema_version,couch_doc_id,created_at) VALUES('related-qv','old-question',2,'en','question-v2',1,'old-doc',2);
+      INSERT INTO studies(id,owner_id,title,description,source_origin,status,quiz_id,created_at,updated_at) VALUES('exact-study','exact-owner','Exact','','direct','active','exact-quiz',2,2),('related-study','exact-owner','Related','','direct','active','related-quiz',2,2),('other-study','other-actor','Other','','direct','active','other-quiz',2,2);
+      INSERT INTO quizzes(id,owner_id,study_id,visibility,origin,active_version_id,created_at,updated_at) VALUES('exact-quiz','exact-owner','exact-study','private','generated_with_cortex','exact-version',2,2),('related-quiz','exact-owner','related-study','private','generated_with_cortex','related-version',2,2),('other-quiz','other-actor','other-study','private','generated_with_cortex','other-version',2,2);
+      INSERT INTO quiz_versions(id,quiz_id,version_num,title,created_at) VALUES('exact-version','exact-quiz',1,'Exact',2),('related-version','related-quiz',1,'Related',2),('other-version','other-quiz',1,'Other',2);
+      INSERT INTO quiz_version_questions(quiz_version_id,position,question_version_id,source_scope) VALUES('exact-version',0,'old-qv','unclassified'),('related-version',0,'related-qv','unclassified'),('other-version',0,'old-qv','unclassified');").execute(&pool).await.unwrap();
+    let mut related_attempt = String::new();
+    for (study, actor, known) in [
+        ("exact-study", "exact-owner", true),
+        ("related-study", "exact-owner", false),
+        ("other-study", "other-actor", false),
+    ] {
+        let (status, detail) =
+            call(&app, "GET", &format!("/studies/{study}"), actor, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(
+            detail["study"]["answer_knowledge_known"], known,
+            "only exact actor+immutable version proof transfers"
+        );
+        let version = detail["study"]["quiz_version_id"].as_str().unwrap();
+        let quiz = detail["study"]["quiz_id"].as_str().unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/studies/{study}/finalization"),
+                actor,
+                None,
+                Some(json!({"expected_quiz_version_id":version}))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (status, attempt) = call(
+            &app,
+            "POST",
+            &format!("/quizzes/{quiz}/attempts"),
+            actor,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{attempt}");
+        if study == "related-study" {
+            related_attempt = attempt["id"].as_str().unwrap().to_string();
+        }
+        let snapshot: String =
+            sqlx::query_scalar("SELECT answer_knowledge_at_start FROM attempts WHERE id=$1")
+                .bind(attempt["id"].as_str().unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            snapshot,
+            if known {
+                "known_answers"
+            } else {
+                "no_recorded_exposure"
+            }
+        );
+    }
+    sqlx::raw_sql("INSERT INTO studies(id,owner_id,title,description,source_origin,status,quiz_id,created_at,updated_at) VALUES('exposure-study','exact-owner','Exposure','','direct','active','exposure-quiz',2,2);
+      INSERT INTO quizzes(id,owner_id,study_id,visibility,origin,active_version_id,created_at,updated_at) VALUES('exposure-quiz','exact-owner','exposure-study','private','generated_with_cortex','exposure-version',2,2);
+      INSERT INTO quiz_versions(id,quiz_id,version_num,title,created_at) VALUES('exposure-version','exposure-quiz',1,'Exposure',2);
+      INSERT INTO quiz_version_questions(quiz_version_id,position,question_version_id,source_scope) VALUES('exposure-version',0,'related-qv','unclassified');").execute(&pool).await.unwrap();
+    let mut held_version = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM question_versions WHERE id='related-qv' FOR UPDATE")
+        .fetch_one(&mut *held_version)
+        .await
+        .unwrap();
+    let reveal_app = app.clone();
+    let cross_reveal = tokio::spawn(async move {
+        call(
+            &reveal_app,
+            "POST",
+            "/studies/exposure-study/questions/old-question/answer-reveal",
+            "exact-owner",
+            None,
+            Some(json!({"expected_version_id":"related-qv","acknowledge_practice_only":true})),
+        )
+        .await
+    });
+    // Observe a real PostgreSQL lock waiter, not a scheduling-only sleep.
+    let mut observed = false;
+    for _ in 0..100 {
+        let waiting:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%question_versions%FOR UPDATE%'").fetch_one(&pool).await.unwrap();
+        if waiting > 0 {
+            observed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        observed,
+        "advance reveal must wait on the actual immutable-version row lock"
+    );
+    let submit_app = app.clone();
+    let submitted_attempt = related_attempt.clone();
+    let cross_submit = tokio::spawn(async move {
+        call(
+            &submit_app,
+            "POST",
+            &format!("/attempts/{submitted_attempt}/submit"),
+            "exact-owner",
+            None,
+            None,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!cross_reveal.is_finished() && !cross_submit.is_finished());
+    held_version.commit().await.unwrap();
+    assert_eq!(cross_reveal.await.unwrap().0, StatusCode::OK);
+    assert_eq!(cross_submit.await.unwrap().0, StatusCode::OK);
+    let completion: String =
+        sqlx::query_scalar("SELECT answer_knowledge_at_completion FROM attempts WHERE id=$1")
+            .bind(related_attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        completion, "known_answers",
+        "advance key disclosure in another draft must be visible before the competing completion snapshot"
+    );
+}
+
+#[tokio::test]
+async fn blind_owner_can_finish_privately_then_publish_without_key_access_and_keep_certificate() {
+    let (app, store, _) = setup_app().await;
+    let (_, source) = call(
+        &app,
+        "POST",
+        "/studies",
+        "knowledge-author",
+        None,
+        Some(json!({"title":"Original"})),
+    )
+    .await;
+    let sid = source["id"].as_str().unwrap();
+    let (_,question)=call(&app,"POST",&format!("/studies/{sid}/questions"),"knowledge-author",None,Some(json!({"language":"en","prompt":"A square has how many sides?","alternatives":[{"id":"a","text":"Four"},{"id":"b","text":"Five"}],"correct_id":"a","explanation":"Four straight sides."}))).await;
+    let (status, public) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/publication"),
+        "knowledge-author",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{public}");
+    let source_quiz = public["id"].as_str().unwrap();
+    let (_, manual_attempt) = call(
+        &app,
+        "POST",
+        &format!("/quizzes/{source_quiz}/attempts"),
+        "knowledge-author",
+        None,
+        None,
+    )
+    .await;
+    let manual_attempt = manual_attempt["id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/attempts/{manual_attempt}/submit"),
+            "knowledge-author",
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, denial) = call(
+        &app,
+        "POST",
+        &format!("/attempts/{manual_attempt}/certificate"),
+        "knowledge-author",
+        Some("1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denial}");
+    assert!(
+        denial
+            .to_string()
+            .contains("answer_knowledge_practice_only")
+    );
+    let (_, target) = call(
+        &app,
+        "POST",
+        "/studies",
+        "blind-learner",
+        None,
+        Some(json!({"title":"Blind learning"})),
+    )
+    .await;
+    let target = target["id"].as_str().unwrap();
+    let (_, reused) = call(
+        &app,
+        "POST",
+        &format!("/studies/{target}/questions/reuse"),
+        "blind-learner",
+        None,
+        Some(json!({"question_version_ids":[question["version_id"]]})),
+    )
+    .await;
+    let quiz = reused["quiz_id"].as_str().unwrap();
+    let version = reused["quiz_version_id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{target}/finalization"),
+            "blind-learner",
+            None,
+            Some(json!({"expected_quiz_version_id":version}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, attempt) = call(
+        &app,
+        "POST",
+        &format!("/quizzes/{quiz}/attempts"),
+        "blind-learner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{attempt}");
+    let attempt = attempt["id"].as_str().unwrap();
+    let qid = question["id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &format!("/attempts/{attempt}/answers/{qid}"),
+            "blind-learner",
+            None,
+            Some(json!({"selected_option_id":"a"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/attempts/{attempt}/submit"),
+            "blind-learner",
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("/attempts/{attempt}/results"),
+            "blind-learner",
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let known: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM quiz_answer_knowledge WHERE actor_id='blind-learner'",
+    )
+    .fetch_one(&store.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        known, 0,
+        "normal completed results review must not poison eligibility"
+    );
+    let snapshot: String =
+        sqlx::query_scalar("SELECT answer_knowledge_at_completion FROM attempts WHERE id=$1")
+            .bind(attempt)
+            .fetch_one(&store.db)
+            .await
+            .unwrap();
+    assert_eq!(snapshot, "no_recorded_exposure");
+    let (_, denial) = call(
+        &app,
+        "POST",
+        &format!("/attempts/{attempt}/certificate"),
+        "blind-learner",
+        None,
+        None,
+    )
+    .await;
+    assert!(denial.to_string().contains("private_quiz"));
+    // Preserve historically current visibility semantics: explicit later publication
+    // does not alter the completed answer-knowledge snapshot.
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{target}/publication"),
+            "blind-learner",
+            None,
+            Some(json!({"expected_quiz_version_id":version}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            "/me/identity",
+            "blind-learner",
+            None,
+            Some(json!({"display_name":"Fixture Learner"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let endpoint = format!("/attempts/{attempt}/certificate");
+    let (a, b) = tokio::join!(
+        call(&app, "POST", &endpoint, "blind-learner", None, None),
+        call(&app, "POST", &endpoint, "blind-learner", None, None)
+    );
+    assert_eq!(a.0, StatusCode::OK, "{:?}", a.1);
+    assert_eq!(b.0, StatusCode::OK, "{:?}", b.1);
+    assert_eq!(a.1["verification_code"], b.1["verification_code"]);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM certificates WHERE attempt_id=$1")
+        .bind(attempt)
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    // Model later positive knowledge and withdrawal with controlled fixture rows;
+    // previously issued records remain retrievable, including revoked status.
+    sqlx::query("INSERT INTO quiz_answer_knowledge(actor_id,quiz_id,recorded_at,reason) VALUES('blind-learner',$1,9999999999,'explicit_reveal')").bind(quiz).execute(&store.db).await.unwrap();
+    sqlx::query("UPDATE quizzes SET visibility='private' WHERE id=$1")
+        .bind(quiz)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE certificates SET status='revoked',revocation_reason='Fixture reason',revoked_at=9999999999 WHERE attempt_id=$1").bind(attempt).execute(&store.db).await.unwrap();
+    let (status, existing) = call(&app, "POST", &endpoint, "blind-learner", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{existing}");
+    assert_eq!(existing["verification_code"], a.1["verification_code"]);
+    assert_eq!(existing["status"], "revoked");
 }

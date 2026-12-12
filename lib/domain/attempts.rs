@@ -335,18 +335,19 @@ pub async fn start_attempt(
     caller: &CallerIdentity,
     quiz_id: &str,
 ) -> Result<AttemptView> {
-    let row =
-        sqlx::query("SELECT owner_id, visibility, active_version_id FROM quizzes WHERE id = $1")
-            .bind(quiz_id)
-            .fetch_optional(&store.db)
-            .await?
-            .ok_or_else(Error::missing)?;
+    let mut tx = store.db.begin().await?;
+    let row = crate::domain::lifecycle::lock_quiz(store, &mut tx, quiz_id).await?;
     let owner_id: String = row.get("owner_id");
     let visibility: String = row.get("visibility");
     let active_vid: String = row.get("active_version_id");
 
     if visibility != "public" && owner_id != caller.user_id && !caller.is_admin() {
         return Err(Error::missing());
+    }
+    if row.get::<String, _>("lifecycle_status") != "active" {
+        return Err(Error::conflict(
+            "quiz_not_finalized: Finish this draft before taking the quiz",
+        ));
     }
     if active_vid.is_empty() {
         return Err(Error::unprocessable(
@@ -357,7 +358,7 @@ pub async fn start_attempt(
         "SELECT COUNT(*) FROM quiz_version_questions WHERE quiz_version_id = $1",
     )
     .bind(&active_vid)
-    .fetch_one(&store.db)
+    .fetch_one(&mut *tx)
     .await?;
     if total == 0 {
         return Err(Error::unprocessable("empty_quiz: Quiz has no questions"));
@@ -365,10 +366,17 @@ pub async fn start_attempt(
 
     let attempt_id = new_id();
     let ts = now();
-    let mut tx = store.db.begin().await?;
+    crate::domain::lifecycle::lock_membership_versions(store, &mut tx, &active_vid).await?;
+    crate::domain::lifecycle::observe_exact_versions(&mut tx, &caller.user_id, quiz_id).await?;
+    let knowledge =
+        if crate::domain::lifecycle::knowledge(&mut tx, &caller.user_id, quiz_id).await? {
+            "known_answers"
+        } else {
+            "no_recorded_exposure"
+        };
     sqlx::query(
-        "INSERT INTO attempts(id, owner_id, quiz_id, quiz_version_id, status, score_correct, score_total, started_at)
-         VALUES($1, $2, $3, $4, 'in_progress', 0, $5, $6)",
+        "INSERT INTO attempts(id, owner_id, quiz_id, quiz_version_id, status, score_correct, score_total, started_at, answer_knowledge_at_start)
+         VALUES($1, $2, $3, $4, 'in_progress', 0, $5, $6, $7)",
     )
     .bind(&attempt_id)
     .bind(&caller.user_id)
@@ -376,6 +384,7 @@ pub async fn start_attempt(
     .bind(&active_vid)
     .bind(total)
     .bind(ts)
+    .bind(knowledge)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -838,11 +847,13 @@ pub async fn submit_attempt(
     caller: &CallerIdentity,
     attempt_id: &str,
 ) -> Result<AttemptResults> {
-    let row = sqlx::query("SELECT owner_id, quiz_version_id, status FROM attempts WHERE id = $1")
-        .bind(attempt_id)
-        .fetch_optional(&store.db)
-        .await?
-        .ok_or_else(Error::missing)?;
+    let row = sqlx::query(
+        "SELECT owner_id, quiz_id, quiz_version_id, status FROM attempts WHERE id = $1",
+    )
+    .bind(attempt_id)
+    .fetch_optional(&store.db)
+    .await?
+    .ok_or_else(Error::missing)?;
     let owner_id: String = row.get("owner_id");
     require_owner(caller, &owner_id)?;
     let status: String = row.get("status");
@@ -887,6 +898,40 @@ pub async fn submit_attempt(
 
     let ts = now();
     let mut tx = store.db.begin().await?;
+    let quiz_id: String = row.get("quiz_id");
+    crate::domain::lifecycle::lock_quiz(store, &mut tx, &quiz_id).await?;
+    let attempt_lock = if store.postgres() {
+        "SELECT status,answer_knowledge_at_start FROM attempts WHERE id=$1 FOR UPDATE"
+    } else {
+        "SELECT status,answer_knowledge_at_start FROM attempts WHERE id=$1"
+    };
+    let current = sqlx::query(attempt_lock)
+        .bind(attempt_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if current.get::<String, _>("status") == "completed" {
+        tx.rollback().await?;
+        return get_results(store, caller, attempt_id).await;
+    }
+    crate::domain::lifecycle::lock_membership_versions(store, &mut tx, &quiz_version_id).await?;
+    crate::domain::lifecycle::observe_attempt_versions(
+        &mut tx,
+        &caller.user_id,
+        &quiz_id,
+        &quiz_version_id,
+    )
+    .await?;
+    let start_knowledge: String = current.get("answer_knowledge_at_start");
+    let completion_knowledge = if start_knowledge == "known_answers"
+        || crate::domain::lifecycle::knowledge(&mut tx, &caller.user_id, &quiz_id).await?
+    {
+        "known_answers"
+    } else if start_knowledge == "legacy_unknown" {
+        "legacy_unknown"
+    } else {
+        "no_recorded_exposure"
+    };
+
     for (qv_id, correct_flag) in updates {
         sqlx::query(
             "UPDATE attempt_answers SET is_correct = $1 WHERE attempt_id = $2 AND question_version_id = $3",
@@ -898,12 +943,13 @@ pub async fn submit_attempt(
         .await?;
     }
     sqlx::query(
-        "UPDATE attempts SET status = 'completed', score_correct = $1, score_total = $2, completed_at = $3 WHERE id = $4",
+        "UPDATE attempts SET status = 'completed', score_correct = $1, score_total = $2, completed_at = $3, answer_knowledge_at_completion=$5 WHERE id = $4",
     )
     .bind(score_correct)
     .bind(score_total)
     .bind(ts)
     .bind(attempt_id)
+    .bind(completion_knowledge)
     .execute(&mut *tx)
     .await?;
     sqlx::query(

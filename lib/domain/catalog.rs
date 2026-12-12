@@ -438,6 +438,18 @@ pub async fn publish_study_quiz(
     tags: Option<Vec<String>>,
     language: Option<&str>,
 ) -> Result<PublicQuizDetail> {
+    publish_study_quiz_at_version(store, caller, study_id, title, tags, language, None).await
+}
+
+pub async fn publish_study_quiz_at_version(
+    store: &Store,
+    caller: &CallerIdentity,
+    study_id: &str,
+    title: Option<String>,
+    tags: Option<Vec<String>>,
+    language: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<PublicQuizDetail> {
     let row = sqlx::query("SELECT owner_id, title, quiz_id FROM studies WHERE id = $1")
         .bind(study_id)
         .fetch_optional(&store.db)
@@ -524,9 +536,9 @@ pub async fn publish_study_quiz(
     // Validate and normalize up to 5 relational tags.
     let mut normalized_tags = Vec::new();
     let mut seen_slugs = HashSet::new();
-    if let Some(raw_tags) = tags {
+    if let Some(ref raw_tags) = tags {
         for raw in raw_tags {
-            if let Some((slug, label)) = normalize_tag(&raw)
+            if let Some((slug, label)) = normalize_tag(raw)
                 && seen_slugs.insert(slug.clone())
             {
                 normalized_tags.push((slug, label));
@@ -541,45 +553,86 @@ pub async fn publish_study_quiz(
 
     let ts = now();
     let mut tx = store.db.begin().await?;
-    let effective_title = title
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .unwrap_or(study_title);
-    sqlx::query("UPDATE quiz_versions SET title = $1 WHERE id = $2")
-        .bind(effective_title)
-        .bind(&active_vid)
-        .execute(&mut *tx)
+    let study_lock = if store.postgres() {
+        "SELECT owner_id,quiz_id FROM studies WHERE id=$1 FOR UPDATE"
+    } else {
+        "SELECT owner_id,quiz_id FROM studies WHERE id=$1"
+    };
+    let locked_study = sqlx::query(study_lock)
+        .bind(study_id)
+        .fetch_one(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM quiz_tags WHERE quiz_id = $1")
-        .bind(&quiz_id)
-        .execute(&mut *tx)
-        .await?;
-    for (slug, label) in normalized_tags {
-        let existing_id: Option<String> = sqlx::query_scalar("SELECT id FROM tags WHERE slug = $1")
-            .bind(&slug)
-            .fetch_optional(&mut *tx)
+    require_owner(caller, &locked_study.get::<String, _>("owner_id"))?;
+    let locked = crate::domain::lifecycle::lock_quiz(store, &mut tx, &quiz_id).await?;
+    if locked_study.get::<String, _>("quiz_id") != quiz_id
+        || locked.get::<String, _>("active_version_id") != active_vid
+        || expected_version.is_some_and(|v| v != active_vid)
+    {
+        return Err(Error::conflict(
+            "quiz_version_changed: Reload the quiz before publishing",
+        ));
+    }
+    let jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM generation_jobs WHERE study_id=$1 AND status IN ('queued','running')",
+    )
+    .bind(study_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if jobs > 0 {
+        return Err(Error::conflict(
+            "generation_in_progress: Finish or stop generation before publishing",
+        ));
+    }
+    let already_active = locked.get::<String, _>("lifecycle_status") == "active";
+    if already_active && (title.is_some() || tags.is_some()) {
+        return Err(Error::conflict(
+            "immutable_quiz_metadata: Finalized quiz title and tags cannot be changed",
+        ));
+    }
+    if !already_active {
+        let effective_title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(study_title);
+        sqlx::query("UPDATE quiz_versions SET title = $1 WHERE id = $2")
+            .bind(effective_title)
+            .bind(&active_vid)
+            .execute(&mut *tx)
             .await?;
-        let tag_id = match existing_id {
-            Some(id) => id,
-            None => {
-                let id = new_id();
-                sqlx::query("INSERT INTO tags(id, slug, label, created_at) VALUES($1, $2, $3, $4)")
+        sqlx::query("DELETE FROM quiz_tags WHERE quiz_id = $1")
+            .bind(&quiz_id)
+            .execute(&mut *tx)
+            .await?;
+        for (slug, label) in normalized_tags {
+            let existing_id: Option<String> =
+                sqlx::query_scalar("SELECT id FROM tags WHERE slug = $1")
+                    .bind(&slug)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let tag_id = match existing_id {
+                Some(id) => id,
+                None => {
+                    let id = new_id();
+                    sqlx::query(
+                        "INSERT INTO tags(id, slug, label, created_at) VALUES($1, $2, $3, $4)",
+                    )
                     .bind(&id)
                     .bind(&slug)
                     .bind(&label)
                     .bind(ts)
                     .execute(&mut *tx)
                     .await?;
-                id
-            }
-        };
-        sqlx::query("INSERT INTO quiz_tags(quiz_id, tag_id) VALUES($1, $2)")
-            .bind(&quiz_id)
-            .bind(&tag_id)
-            .execute(&mut *tx)
-            .await?;
+                    id
+                }
+            };
+            sqlx::query("INSERT INTO quiz_tags(quiz_id, tag_id) VALUES($1, $2)")
+                .bind(&quiz_id)
+                .bind(&tag_id)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
-    sqlx::query("UPDATE quizzes SET visibility = 'public', updated_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE quizzes SET visibility = 'public', lifecycle_status='active',finalized_version_id=active_version_id,finalized_at=COALESCE(finalized_at,$1), updated_at = $1 WHERE id = $2")
         .bind(ts)
         .bind(&quiz_id)
         .execute(&mut *tx)
@@ -810,7 +863,7 @@ pub async fn get_public_quiz(
          JOIN quiz_versions qv ON qv.id = q.active_version_id
          LEFT JOIN studies s ON s.id = q.study_id
          LEFT JOIN certificate_holders ch ON ch.owner_id = q.owner_id
-         WHERE q.id = $1 AND q.visibility = 'public'",
+         WHERE q.id = $1 AND q.visibility = 'public' AND q.lifecycle_status='active'",
     )
     .bind(quiz_id)
     .fetch_optional(&store.db)
@@ -915,7 +968,7 @@ pub async fn list_catalog(store: &Store, query: CatalogQuery) -> Result<CatalogP
          JOIN quiz_versions qv ON qv.id = q.active_version_id
          LEFT JOIN studies s ON s.id = q.study_id
          LEFT JOIN certificate_holders ch ON ch.owner_id = q.owner_id
-         WHERE q.visibility = 'public'
+         WHERE q.visibility = 'public' AND q.lifecycle_status='active'
          ORDER BY q.updated_at DESC",
     )
     .fetch_all(&store.db)
@@ -1066,7 +1119,7 @@ fn public_question_version_sources_query(
              JOIN quiz_version_questions qvq ON qvq.quiz_version_id = qversion.id
              JOIN question_versions question_version ON question_version.id = qvq.question_version_id
              JOIN questions question ON question.id = question_version.question_id
-             WHERE q.visibility = 'public'
+             WHERE q.visibility = 'public' AND q.lifecycle_status='active'
                AND (qvq.source_scope <> 'reused_public_question_version'
                     OR (qvq.origin_quiz_id IS NOT NULL
                         AND qvq.origin_quiz_version_id IS NOT NULL
@@ -1159,15 +1212,20 @@ async fn build_public_question_search_projection(
     quiz_id: &str,
     max_questions: Option<usize>,
 ) -> Result<PublicQuestionSearchProjection> {
-    let quiz = sqlx::query("SELECT visibility, active_version_id FROM quizzes WHERE id = $1")
-        .bind(quiz_id)
-        .fetch_optional(&mut *connection)
-        .await?;
+    let quiz = sqlx::query(
+        "SELECT visibility, lifecycle_status, active_version_id FROM quizzes WHERE id = $1",
+    )
+    .bind(quiz_id)
+    .fetch_optional(&mut *connection)
+    .await?;
     let Some(quiz) = quiz else {
         return Ok(PublicQuestionSearchProjection::default());
     };
     let active_version_id: String = quiz.get("active_version_id");
-    if quiz.get::<String, _>("visibility") != "public" || active_version_id.is_empty() {
+    if quiz.get::<String, _>("visibility") != "public"
+        || quiz.get::<String, _>("lifecycle_status") != "active"
+        || active_version_id.is_empty()
+    {
         return Ok(PublicQuestionSearchProjection::default());
     }
     let title: Option<String> =
@@ -1404,7 +1462,7 @@ pub async fn list_catalog_questions(
            JOIN quiz_version_questions qvq ON qvq.quiz_version_id = qv.id
            JOIN question_versions qquestion ON qquestion.id = qvq.question_version_id
            JOIN questions question ON question.id = qquestion.question_id
-           WHERE q.visibility = 'public'
+           WHERE q.visibility = 'public' AND q.lifecycle_status='active'
              AND (qvq.source_scope <> 'reused_public_question_version'
                   OR (qvq.origin_quiz_id IS NOT NULL AND qvq.origin_quiz_version_id IS NOT NULL
                       AND EXISTS (SELECT 1 FROM quiz_versions ov
