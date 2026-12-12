@@ -18,6 +18,8 @@ pub const MAX_SELECTION_RANGES: usize = 100;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct StudySummary {
+    #[serde(flatten)]
+    pub lifecycle: crate::domain::lifecycle::StudyQuizLifecycle,
     pub latest_generation: Option<crate::domain::generations::GenerationJobSummary>,
     pub id: String,
     pub title: String,
@@ -692,7 +694,8 @@ async fn load_owned_study(
         ));
     }
 
-    Ok(StudySummary {
+    let mut summary = StudySummary {
+        lifecycle: Default::default(),
         latest_generation: crate::domain::generations::latest_for_study(store, caller, study_id)
             .await?,
         id: row.get("id"),
@@ -704,7 +707,9 @@ async fn load_owned_study(
         expires_at,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
-    })
+    };
+    crate::domain::lifecycle::attach(store, caller, std::slice::from_mut(&mut summary)).await?;
+    Ok(summary)
 }
 
 async fn load_sources(store: &Store, study_id: &str) -> Result<Vec<SourceSummary>> {
@@ -762,6 +767,7 @@ pub async fn create_study(
     .await?;
 
     Ok(StudySummary {
+        lifecycle: Default::default(),
         latest_generation: None,
         id,
         title: title.to_string(),
@@ -1195,6 +1201,7 @@ pub async fn list_studies(
         .into_iter()
         .map(|row| {
             Ok(StudySummary {
+                lifecycle: Default::default(),
                 latest_generation: None,
                 id: row.try_get("id")?,
                 title: row.try_get("title")?,
@@ -1214,6 +1221,7 @@ pub async fn list_studies(
     for item in &mut items {
         item.latest_generation = latest.remove(&item.id);
     }
+    crate::domain::lifecycle::attach(store, caller, &mut items).await?;
     Ok(StudyHistoryPage {
         items,
         total,
