@@ -3805,3 +3805,249 @@ async fn blind_owner_can_finish_privately_then_publish_without_key_access_and_ke
     assert_eq!(existing["verification_code"], a.1["verification_code"]);
     assert_eq!(existing["status"], "revoked");
 }
+
+async fn manual_title_history_contract(app: &Router, store: &Store) {
+    let owner = "manual-title-owner";
+    let chosen_title = "Original manual title";
+    let (status, study) = call(
+        app,
+        "POST",
+        "/studies",
+        owner,
+        None,
+        Some(json!({"title":chosen_title})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let study = study["id"].as_str().unwrap();
+    let question = json!({"language":"en","prompt":"How many sides does a triangle have?","alternatives":[{"id":"a","text":"Three"},{"id":"b","text":"Four"}],"correct_id":"a","explanation":"A triangle has three sides."});
+    let (status, _) = call(
+        app,
+        "POST",
+        &format!("/studies/{study}/questions"),
+        owner,
+        None,
+        Some(question),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, detail) = call(app, "GET", &format!("/studies/{study}"), owner, None, None).await;
+    let quiz = detail["study"]["quiz_id"].as_str().unwrap();
+    let version = detail["study"]["quiz_version_id"].as_str().unwrap();
+    let title: String = sqlx::query_scalar("SELECT title FROM quiz_versions WHERE id=$1")
+        .bind(version)
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(title, chosen_title);
+    let (status, _) = call(
+        app,
+        "POST",
+        &format!("/studies/{study}/finalization"),
+        owner,
+        None,
+        Some(json!({"expected_quiz_version_id":version})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, attempt) = call(
+        app,
+        "POST",
+        &format!("/quizzes/{quiz}/attempts"),
+        owner,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let attempt = attempt["id"].as_str().unwrap();
+    let (status, _) = call(
+        app,
+        "POST",
+        &format!("/attempts/{attempt}/submit"),
+        owner,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, history) = call(
+        app,
+        "GET",
+        "/attempts?q=Original%20manual%20title",
+        owner,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history["items"].as_array().unwrap().len(), 1);
+    assert_eq!(history["items"][0]["id"], attempt);
+    assert_eq!(history["items"][0]["quiz_title"], chosen_title);
+}
+
+async fn custom_title_snapshot_contract(app: &Router, store: &Store) {
+    let owner = "custom-title-owner";
+    let (status, study) = call(
+        app,
+        "POST",
+        "/studies",
+        owner,
+        None,
+        Some(json!({"title":"Original study title"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let study = study["id"].as_str().unwrap();
+    let question = json!({"language":"en","prompt":"Which number is two?","alternatives":[{"id":"a","text":"Two"},{"id":"b","text":"Three"}],"correct_id":"a","explanation":"Two is two."});
+    assert_eq!(
+        call(
+            app,
+            "POST",
+            &format!("/studies/{study}/questions"),
+            owner,
+            None,
+            Some(question.clone())
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (_, first) = call(app, "GET", &format!("/studies/{study}"), owner, None, None).await;
+    let first_version = first["study"]["quiz_version_id"].as_str().unwrap();
+    // Seed an already-customized current Draft title, then change the study
+    // name. Neither operation authorizes rewriting a prior quiz snapshot.
+    sqlx::query("UPDATE quiz_versions SET title='Custom question-set title' WHERE id=$1")
+        .bind(first_version)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE studies SET title='Renamed study' WHERE id=$1")
+        .bind(study)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            app,
+            "POST",
+            &format!("/studies/{study}/questions"),
+            owner,
+            None,
+            Some(question.clone())
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let (_, second) = call(app, "GET", &format!("/studies/{study}"), owner, None, None).await;
+    let second_version = second["study"]["quiz_version_id"].as_str().unwrap();
+    assert_ne!(first_version, second_version);
+    for version in [first_version, second_version] {
+        let title: String = sqlx::query_scalar("SELECT title FROM quiz_versions WHERE id=$1")
+            .bind(version)
+            .fetch_one(&store.db)
+            .await
+            .unwrap();
+        assert_eq!(title, "Custom question-set title");
+    }
+    assert_eq!(
+        call(
+            app,
+            "POST",
+            &format!("/studies/{study}/finalization"),
+            owner,
+            None,
+            Some(json!({"expected_quiz_version_id":second_version}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            app,
+            "POST",
+            &format!("/studies/{study}/questions"),
+            owner,
+            None,
+            Some(question)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let title: String = sqlx::query_scalar("SELECT title FROM quiz_versions WHERE id=$1")
+        .bind(second_version)
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(title, "Custom question-set title");
+}
+
+#[tokio::test]
+async fn manual_quiz_title_reaches_finalized_attempt_history() {
+    let (app, store, _) = setup_app().await;
+    manual_title_history_contract(&app, &store).await;
+}
+
+#[tokio::test]
+async fn manual_quiz_revisions_preserve_custom_titles_and_old_snapshots() {
+    let (app, store, _) = setup_app().await;
+    custom_title_snapshot_contract(&app, &store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable certifications_title_test PostgreSQL vector fixture"]
+async fn manual_quiz_title_postgres_contract() {
+    let url = std::env::var("CERTIFICATIONS_TITLE_TEST_DATABASE_URL")
+        .expect("explicit disposable title fixture required");
+    let parsed = reqwest::Url::parse(&url).unwrap();
+    assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+    assert_eq!(parsed.username(), "certifications_title_fixture");
+    assert_eq!(parsed.path(), "/certifications_title_test");
+    assert!(parsed.password().is_none());
+    assert_ne!(parsed.port(), Some(5432));
+    sqlx::any::install_default_drivers();
+    let db = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(existing, 0, "fixture must be a fresh disposable database");
+    sqlx::query("CREATE EXTENSION vector")
+        .execute(&db)
+        .await
+        .unwrap();
+    for (name, migration) in lifecycle_postgres_migrations::all() {
+        sqlx::raw_sql(&migration)
+            .execute(&db)
+            .await
+            .unwrap_or_else(|error| panic!("fixture migration {name}: {error}"));
+    }
+    db.close().await;
+    let mut settings = test_settings();
+    settings.database_url = url;
+    settings.annotations_url = "http://127.0.0.1:1".into();
+    settings.fsm_url = "http://127.0.0.1:1".into();
+    settings.fsm_key = "isolated-title-fixture".into();
+    let mut store = Store::connect(&settings).await.unwrap();
+    store.docs = Documents::Memory(Documents::memory());
+    store.reports = Arc::new(MockReports);
+    // Migration019 already publishes and validates the runtime question contract.
+    let app = presentation::router(App {
+        store: store.clone(),
+        settings,
+        quotas: QuotaCache::default(),
+        signatures: Default::default(),
+    });
+    manual_title_history_contract(&app, &store).await;
+    custom_title_snapshot_contract(&app, &store).await;
+    store.db.close().await;
+}
