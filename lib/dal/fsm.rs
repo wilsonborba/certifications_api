@@ -1,4 +1,6 @@
 use crate::core::{Error, Result};
+use axum::body::Bytes;
+use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -12,7 +14,18 @@ use std::{
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+
 pub trait FsmClient: Send + Sync {
+    fn stream_bytes<'a>(&'a self, ref_key: &'a str) -> BoxFuture<'a, Result<ByteStream>> {
+        Box::pin(async move {
+            let bytes = self.get_bytes_bounded(ref_key, 512 * 1024 * 1024).await?;
+            Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(Bytes::from(bytes)) },
+            )) as ByteStream)
+        })
+    }
+
     fn put_file<'a>(
         &'a self,
         ref_key: &'a str,
@@ -188,6 +201,36 @@ impl HttpFsm {
 }
 
 impl FsmClient for HttpFsm {
+    fn stream_bytes<'a>(&'a self, ref_key: &'a str) -> BoxFuture<'a, Result<ByteStream>> {
+        Box::pin(async move {
+            // Backpressure from a slow downloader must not exhaust a total
+            // request timeout. Bound connection time and idle reads instead.
+            let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| Error::unavailable())?;
+            let response = client
+                .get(self.url(Some(ref_key))?)
+                .bearer_auth(&self.api_key)
+                .send()
+                .await
+                .map_err(|_| Error::unavailable())?;
+            if response.status().as_u16() == 404 {
+                return Err(Error::missing());
+            }
+            if !response.status().is_success() {
+                return Err(Error::unavailable());
+            }
+            Ok(Box::pin(
+                response
+                    .bytes_stream()
+                    .map(|chunk| chunk.map_err(|_| Error::unavailable())),
+            ) as ByteStream)
+        })
+    }
+
     fn put_bytes<'a>(&'a self, ref_key: &'a str, bytes: &'a [u8]) -> BoxFuture<'a, Result<String>> {
         let filename = ref_key.rsplit('/').next().unwrap_or("source.bin");
         let mime = if filename.ends_with(".pdf") {
