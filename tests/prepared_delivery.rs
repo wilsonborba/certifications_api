@@ -181,8 +181,21 @@ async fn workflow(postgres: Option<String>) {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let fixture = Store::fixture().await;
+    let postgres_mode = postgres.is_some();
     let mut store = if let Some(url) = postgres {
-        let store = Store::connect(&settings(&base, url)).await.unwrap();
+        // Startup must reject an unprovisioned database without creating tables.
+        assert!(Store::connect(&settings(&base, url.clone())).await.is_err());
+        let db = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let tables: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname='public'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(tables, 0);
         for name in std::fs::read_dir("migrations")
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -190,11 +203,12 @@ async fn workflow(postgres: Option<String>) {
             .collect::<std::collections::BTreeSet<_>>()
         {
             sqlx::raw_sql(&std::fs::read_to_string(name).unwrap())
-                .execute(&store.db)
+                .execute(&db)
                 .await
                 .unwrap();
         }
-        store
+        db.close().await;
+        Store::connect(&settings(&base, url)).await.unwrap()
     } else {
         Store::fixture().await
     };
@@ -231,10 +245,14 @@ async fn workflow(postgres: Option<String>) {
         })
         .collect(),
     };
-    schemas::save_draft(&store.db, &draft).await.unwrap();
-    schemas::publish(&store.db, QUESTION_SCHEMA_NAME, QUESTION_SCHEMA_VERSION)
-        .await
-        .unwrap();
+    if !postgres_mode {
+        schemas::save_draft(&store.db, &draft).await.unwrap();
+        schemas::publish(&store.db, QUESTION_SCHEMA_NAME, QUESTION_SCHEMA_VERSION)
+            .await
+            .unwrap();
+    } else {
+        schemas::check_builtin_contracts(&store.db).await.unwrap();
+    }
     let caller = CallerIdentity {
         user_id: "delivery-owner".into(),
         access_level: 3,
@@ -293,6 +311,18 @@ async fn workflow(postgres: Option<String>) {
             calls.iter().filter(|s| s.as_str() == "cortex-chat").count(),
             2
         );
+    }
+    if postgres_mode {
+        let migration = include_str!("../migrations/019_v2_builtin_document_contracts.sql");
+        let before:i64=sqlx::query_scalar("SELECT published_at FROM schema_versions WHERE schema_name='question-v2' AND version=2").fetch_one(&store.db).await.unwrap();
+        sqlx::raw_sql(migration).execute(&store.db).await.unwrap();
+        let after:i64=sqlx::query_scalar("SELECT published_at FROM schema_versions WHERE schema_name='question-v2' AND version=2").fetch_one(&store.db).await.unwrap();
+        assert_eq!(before, after);
+        sqlx::query("UPDATE schema_fields SET field_type='object' WHERE schema_name='question-v2' AND version=2 AND field_path='prompt'").execute(&store.db).await.unwrap();
+        assert!(schemas::check_builtin_contracts(&store.db).await.is_err());
+        assert!(sqlx::raw_sql(migration).execute(&store.db).await.is_err());
+        sqlx::query("UPDATE schema_fields SET field_type='string' WHERE schema_name='question-v2' AND version=2 AND field_path='prompt'").execute(&store.db).await.unwrap();
+        schemas::check_builtin_contracts(&store.db).await.unwrap();
     }
     store.db.close().await;
     task.abort();

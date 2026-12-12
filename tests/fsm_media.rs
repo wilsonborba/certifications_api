@@ -69,6 +69,13 @@ async fn media_uses_opaque_keys_bounded_reads_and_one_post_per_failed_upload() {
     assert_eq!(key, "opaque-one");
     assert_eq!(client.get_bytes_bounded(&key, 6).await.unwrap(), b"source");
     assert!(client.get_bytes_bounded(&key, 5).await.is_err());
+    use futures_util::StreamExt;
+    let mut stream = client.stream_bytes(&key).await.unwrap();
+    let mut streamed = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        streamed.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(streamed, b"source");
     client.delete_ref(&key).await.unwrap();
     for mode in 1..=3 {
         state.mode.store(mode, Ordering::SeqCst);

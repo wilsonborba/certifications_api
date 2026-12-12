@@ -235,6 +235,11 @@ async fn exact_size_corrupt_terminal_bytes_are_never_emitted() {
     )
     .await
     .unwrap();
+    // An existing release pointer protects this Media item from other cleanup.
+    certifications_api::domain::cleanup::delete_fsm_or_queue(&store, "release")
+        .await
+        .unwrap();
+    assert!(fsm.has_blob("release"));
     fsm.seed("release", b"corrupt");
     let mut stream = app_releases::checked_stream(&store, &release)
         .await
