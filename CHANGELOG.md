@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [unreleased]
+## [2.0.0] - 2026-12-12
 
 ### 🚀 Features
 
@@ -186,6 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(changelog)* Record owner-authorized visual rendering ([`78b0b3c`](https://github.com/wilsonborba/certifications_api/commit/78b0b3c7fa32f8149e7ecb41f157f99d2d6f49dd))
 - *(changelog)* Record visual source provenance and live rechecks ([`0ef5d8c`](https://github.com/wilsonborba/certifications_api/commit/0ef5d8ca70b7bb7ab468ef865022a15a55bccc22))
 - *(changelog)* Record prepared visual outcome layout ([`6750b6d`](https://github.com/wilsonborba/certifications_api/commit/6750b6d9256878dbaf4b1654d51647796037e218))
+- *(changelog)* Record integrated Certifications v2 changes ([`ced95b9`](https://github.com/wilsonborba/certifications_api/commit/ced95b978a05ff631c9c0d005e9787e76fa9df4b))
 
 ### 🎨 Styling
 
@@ -205,6 +206,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ⚙️ Miscellaneous Tasks
 
+- *(release)* Sync release/v1.0.0 back to development ([`da7ef9d`](https://github.com/wilsonborba/certifications_api/commit/da7ef9dc5beaa07429ea3bae5ee9a2ee752bc5fa))
 - *(release)* Sync release/v1.0.0 back to feature/main ([`b014731`](https://github.com/wilsonborba/certifications_api/commit/b014731f5f5218f649958c424d281d595b21f826))
 - *(security)* Add app-owned ClamAV runtime without system service (#47) ([`17ff9bc`](https://github.com/wilsonborba/certifications_api/commit/17ff9bcf9633f7eecdbf1d723d31d24d9b8d0f66))
 - Remove ignored docs artifact from public branch ([`c44b9cb`](https://github.com/wilsonborba/certifications_api/commit/c44b9cb866d2546e93a4fe59c311cb1d3fd679ef))
@@ -219,9 +221,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(integration)* Include scoped Media and Annotations imports (#53) ([`e1741ce`](https://github.com/wilsonborba/certifications_api/commit/e1741ce8ca142978867fc0bf9828d86ee1bc78e1))
 - *(integration)* Include verified native delivery (#52) ([`2fecfb8`](https://github.com/wilsonborba/certifications_api/commit/2fecfb8c4a5892973022843c4a6d0e68974bc87c))
 - *(gitflow)* Integrate reviewed v2 storage, delivery, and provisioning (#46) ([`da57712`](https://github.com/wilsonborba/certifications_api/commit/da57712c60e768456ef6565582343d832def01f3))
+- *(gitflow)* Integrate reviewed v2 features into development ([`5ff58c5`](https://github.com/wilsonborba/certifications_api/commit/5ff58c5f70401caa35063cd3ab769adc68250714))
 - *(gitflow)* Integrate unprivileged Certifications service configuration (#46) ([`48d26a1`](https://github.com/wilsonborba/certifications_api/commit/48d26a14fb091b43233cc41d95dcd6afcca8a19c))
+- *(gitflow)* Integrate verified service identity into development ([`0237d78`](https://github.com/wilsonborba/certifications_api/commit/0237d78b4d5f9a43ad1c1d9a7c0a2afeb03547e3))
 - *(gitflow)* Integrate bounded Cortex generation calls (#55) ([`6ef1a3f`](https://github.com/wilsonborba/certifications_api/commit/6ef1a3f56ee40124b7127c51b6e057c59a502fc6))
+- *(gitflow)* Promote Cortex generation deadline correction ([`13540d0`](https://github.com/wilsonborba/certifications_api/commit/13540d075a52867c2ae20d1a3df53ce2f5740174))
 - *(gitflow)* Integrate user-scoped Reports and visual publication checks (#54) ([`72f8b0c`](https://github.com/wilsonborba/certifications_api/commit/72f8b0c813a32ebac142eede9efd2f08b2ad7199))
+- *(gitflow)* Promote reviewed rendering and publication checks ([`fccab8d`](https://github.com/wilsonborba/certifications_api/commit/fccab8dcad6a1a6110604dcd4dda252bc26db1a5))
 ## [1.0.0] - 2026-09-08
 
 ### 🚀 Features
