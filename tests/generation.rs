@@ -116,6 +116,7 @@ impl ReportsClient for MockReportSource {
                 && dataset == "data"
             {
                 Ok(ReportDatasetMaterial {
+                    visual_context: None,
                     bytes: self.bytes.lock().unwrap().clone(),
                     is_restricted: false,
                     row_count: 1,
@@ -312,6 +313,7 @@ impl CortexClient for MockCortex {
             Ok(GenerationResult {
                 output_error: None,
                 questions: vec![GeneratedQuestion {
+                    visual_refs: Vec::new(),
                     prompt,
                     alternatives: vec![
                         GeneratedAlternative {
@@ -361,6 +363,7 @@ impl CortexClient for MockCortex {
                 questions: questions
                     .iter()
                     .map(|q| GeneratedQuestion {
+                        visual_refs: q.visual_refs.clone(),
                         prompt: q.prompt.replace("细胞", "").trim().to_string(),
                         alternatives: q.alternatives.clone(),
                         correct_id: q.correct_id.clone(),
@@ -2555,4 +2558,417 @@ async fn real_envelopes_preserve_terminal_correlation_without_replaying_unusable
         upstream.abort();
         let _ = upstream.await;
     }
+}
+
+struct VisualCortex {
+    calls: AtomicUsize,
+    invent_reference: bool,
+}
+impl CortexClient for VisualCortex {
+    fn is_configured(&self) -> bool {
+        true
+    }
+    fn generate_questions<'a>(
+        &'a self,
+        req: &'a GenerationRequest,
+    ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            let candidate = req
+                .visual_candidates
+                .iter()
+                .find(|candidate| candidate["visual"] == "bar");
+            let (source, reference, options, correct) = if let Some(candidate) = candidate {
+                let category = candidate["mapping"]["category"][0].as_str().unwrap();
+                let measure = candidate["mapping"]["value"][0].as_str().unwrap();
+                let rows = candidate["rows"].as_array().unwrap();
+                let correct = rows
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| {
+                        a[measure]
+                            .as_f64()
+                            .unwrap()
+                            .total_cmp(&b[measure].as_f64().unwrap())
+                    })
+                    .unwrap()
+                    .0;
+                let alternatives = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| GeneratedAlternative {
+                        id: format!("choice-{i}"),
+                        text: row[category].as_str().unwrap().into(),
+                    })
+                    .collect();
+                (
+                    candidate["source_id"].as_str().unwrap().to_string(),
+                    Some(candidate["visual_ref"].as_str().unwrap().to_string()),
+                    alternatives,
+                    format!("choice-{correct}"),
+                )
+            } else {
+                (
+                    req.source_ids[0].clone(),
+                    None,
+                    vec![
+                        GeneratedAlternative {
+                            id: "choice-0".into(),
+                            text: "Two".into(),
+                        },
+                        GeneratedAlternative {
+                            id: "choice-1".into(),
+                            text: "Three".into(),
+                        },
+                    ],
+                    "choice-1".into(),
+                )
+            };
+            let questions=(0..req.count).map(|index|GeneratedQuestion{prompt:if candidate.is_some(){format!("Which category has the largest revenue in this source snapshot? Item {}",index+1)}else{format!("How many sides has a triangle? Item {}",index+1)},alternatives:options.clone(),correct_id:correct.clone(),explanation:"The original selected source supplies the values.".into(),source_id:source.clone(),citation_ref:"selected source rows".into(),visual_refs:if self.invent_reference{vec!["cert-visual-v1:invented".into()]}else{reference.clone().into_iter().collect()}}).collect();
+            Ok(GenerationResult {
+                output_error: None,
+                questions,
+                session_id: "isolated-visual-session".into(),
+                output_id: "isolated-visual-output".into(),
+                status: "done".into(),
+            })
+        })
+    }
+    fn correct_language<'a>(
+        &'a self,
+        _owner: &'a str,
+        _language: &'a str,
+        _questions: &'a [GeneratedQuestion],
+    ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
+        Box::pin(async { Err(certifications_api::core::Error::unavailable()) })
+    }
+    fn fetch_timing_averages<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, CoreResult<Vec<certifications_api::dal::cortex::TimingAverage>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+struct QueuedVisual {
+    store: Store,
+    app: Router,
+    cortex: Arc<VisualCortex>,
+    fsm: Arc<MemoryFsm>,
+    study: String,
+    source: String,
+    job: String,
+}
+async fn queued_visual(invent: bool, count: i64, plain: bool) -> QueuedVisual {
+    let mut store = Store::fixture().await;
+    let cortex = Arc::new(VisualCortex {
+        calls: AtomicUsize::new(0),
+        invent_reference: invent,
+    });
+    let fsm = MemoryFsm::opaque();
+    store.cortex = cortex.clone();
+    store.fsm = fsm.clone();
+    publish_question_schema(&store).await;
+    let app = presentation::router(App {
+        store: store.clone(),
+        settings: test_settings(),
+        quotas: QuotaCache::default(),
+        signatures: Default::default(),
+    });
+    let (_, study) = call(
+        &app,
+        "POST",
+        "/studies",
+        Some("u1"),
+        Some(json!({"title":"Isolated source-grounded visual quiz"})),
+    )
+    .await;
+    let study = study["id"].as_str().unwrap().to_string();
+    let (status,source)=call(&app,"POST",&format!("/studies/{study}/sources"),Some("u1"),Some(if plain{json!({"filename":"facts.txt","mime_type":"text/plain","content_text":"A triangle has three sides."})}else{json!({"filename":"revenue.csv","mime_type":"text/csv","content_text":"Month,Revenue (USD)\nJanuary,100\nFebruary,250\nMarch,150"})})).await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    let source = source["id"].as_str().unwrap().to_string();
+    let (status,job)=call(&app,"POST",&format!("/studies/{study}/generations"),Some("u1"),Some(json!({"language":"en","count":count,"idempotency_key":"isolated-visual","launch_intent":"assessment"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{job}");
+    let job = job["id"].as_str().unwrap().to_string();
+    QueuedVisual {
+        store,
+        app,
+        cortex,
+        fsm,
+        study,
+        source,
+        job,
+    }
+}
+fn visual_caller() -> CallerIdentity {
+    CallerIdentity {
+        user_id: "u1".into(),
+        access_level: 0,
+        display_name: None,
+    }
+}
+
+#[tokio::test]
+async fn generated_quiz_commits_grounded_png_with_question_and_serves_pinned_attempt_archive() {
+    let fixture = queued_visual(false, 1, false).await;
+    let done = generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.saved_count, 1);
+    assert_eq!(
+        fixture.cortex.calls.load(Ordering::SeqCst),
+        1,
+        "visuals reuse the same existing Thalis turn"
+    );
+    let asset=sqlx::query("SELECT id,question_id,result_question_version_id,result_quiz_version_id,fsm_ref,payload_sha256,generated_source_id,source_material_sha256,source_visual_ref,renderer_template,renderer_version FROM question_visuals").fetch_one(&fixture.store.db).await.unwrap();
+    assert_eq!(
+        asset.get::<String, _>("generated_source_id"),
+        fixture.source
+    );
+    assert_eq!(
+        asset.get::<String, _>("renderer_template"),
+        "certifications-source-bar"
+    );
+    assert_eq!(asset.get::<i64, _>("renderer_version"), 1);
+    assert!(
+        asset
+            .get::<String, _>("source_visual_ref")
+            .starts_with("cert-visual-v1:")
+    );
+    let png = fixture
+        .store
+        .fsm
+        .get_bytes(&asset.get::<String, _>("fsm_ref"))
+        .await
+        .unwrap();
+    assert_eq!(
+        certifications_api::dal::fsm::sha256_hex(&png),
+        asset.get::<String, _>("payload_sha256")
+    );
+    assert_eq!(image::load_from_memory(&png).unwrap().width(), 1024);
+    if let Ok(path) = std::env::var("CERTIFICATIONS_VISUAL_FIXTURE_DIR") {
+        std::fs::write(
+            std::path::Path::new(&path).join("generated-quiz-revenue.png"),
+            &png,
+        )
+        .unwrap();
+    }
+    let (status, composition) = call(
+        &fixture.app,
+        "GET",
+        &format!("/studies/{}/questions?view=preview", fixture.study),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let question = &composition["items"][0];
+    assert!(question.get("correct_id").is_none());
+    assert!(question.get("explanation").is_none());
+    assert_eq!(question["visuals"][0]["id"], asset.get::<String, _>("id"));
+    let (_, detail) = call(
+        &fixture.app,
+        "GET",
+        &format!("/studies/{}", fixture.study),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(detail["study"]["quiz_lifecycle"], "draft");
+    assert_eq!(detail["study"]["answer_knowledge_known"], false);
+    assert_eq!(
+        call(
+            &fixture.app,
+            "POST",
+            &format!("/studies/{}/finalization", fixture.study),
+            Some("u1"),
+            Some(
+                json!({"expected_quiz_version_id":asset.get::<String,_>("result_quiz_version_id")})
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let quiz = done.quiz_id.unwrap();
+    let (status, attempt) = call(
+        &fixture.app,
+        "POST",
+        &format!("/quizzes/{quiz}/attempts"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{attempt}");
+    let attempt_id = attempt["id"].as_str().unwrap();
+    let taken = &attempt["questions"][0];
+    assert!(taken.get("correct_id").is_none());
+    assert!(taken.get("explanation").is_none());
+    assert_eq!(taken["visuals"][0]["id"], asset.get::<String, _>("id"));
+    let image_path = format!(
+        "/attempts/{attempt_id}/question_versions/{}/visuals/{}",
+        asset.get::<String, _>("result_question_version_id"),
+        asset.get::<String, _>("id")
+    );
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::get(&image_path)
+                .header("x-uuid", "u1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        png
+    );
+    assert_eq!(
+        call(&fixture.app, "GET", &image_path, Some("other-user"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &fixture.app,
+            "POST",
+            &format!("/attempts/{attempt_id}/submit"),
+            Some("u1"),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, results) = call(
+        &fixture.app,
+        "GET",
+        &format!("/attempts/{attempt_id}/results"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        results["questions"][0]["visuals"][0]["id"],
+        asset.get::<String, _>("id")
+    );
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::get(&image_path)
+                .header("x-uuid", "u1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        png
+    );
+}
+
+#[tokio::test]
+async fn invented_visual_reference_is_known_unusable_output_without_assets_or_replay() {
+    let fixture = queued_visual(true, 1, false).await;
+    let puts = fixture.fsm.put_count();
+    let error = generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+        .await
+        .unwrap_err();
+    assert!(error.1.starts_with("invalid_cortex_output"));
+    let done = generations::get_job(&fixture.store, &visual_caller(), &fixture.job)
+        .await
+        .unwrap();
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.error_code, "invalid_cortex_output");
+    assert_eq!(fixture.fsm.put_count(), puts);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_versions")
+            .fetch_one(&fixture.store.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        call(
+            &fixture.app,
+            "POST",
+            &format!("/generations/{}/resume", fixture.job),
+            Some("u1"),
+            None
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(fixture.cortex.calls.load(Ordering::SeqCst), 1);
+}
+#[tokio::test]
+async fn visual_sql_rollback_compensates_new_pngs_and_preserves_original_source() {
+    let fixture = queued_visual(false, 2, false).await;
+    let before = fixture.fsm.blob_count();
+    sqlx::raw_sql("CREATE TRIGGER reject_generated_visual BEFORE INSERT ON question_visuals BEGIN SELECT RAISE(FAIL,'isolated visual insertion failure'); END;").execute(&fixture.store.db).await.unwrap();
+    assert!(
+        generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+            .await
+            .is_err()
+    );
+    for table in [
+        "questions",
+        "question_versions",
+        "question_visuals",
+        "question_version_visual_refs",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&fixture.store.db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    assert_eq!(
+        fixture.fsm.blob_count(),
+        before,
+        "only newly staged PNGs are compensated; original source survives"
+    );
+    let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sources WHERE status='ready'")
+        .fetch_one(&fixture.store.db)
+        .await
+        .unwrap();
+    assert_eq!(refs, 1);
+}
+#[tokio::test]
+async fn unstructured_source_generates_text_only_without_extra_model_or_png_upload() {
+    let fixture = queued_visual(false, 1, true).await;
+    let before = fixture.fsm.put_count();
+    let done = generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(fixture.fsm.put_count(), before);
+    assert_eq!(fixture.cortex.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_visuals")
+            .fetch_one(&fixture.store.db)
+            .await
+            .unwrap(),
+        0
+    );
 }

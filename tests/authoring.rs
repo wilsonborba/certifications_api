@@ -139,6 +139,7 @@ impl ReportsClient for MockReports {
     ) -> BoxFuture<'a, CoreResult<ReportDatasetMaterial>> {
         Box::pin(async {
             Ok(ReportDatasetMaterial {
+                visual_context: None,
                 bytes: b"[]".to_vec(),
                 is_restricted: false,
                 row_count: 1,

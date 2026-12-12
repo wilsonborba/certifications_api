@@ -61,6 +61,7 @@ async fn uploads_selected_bytes_then_uses_the_exact_temporary_sync_chat_contract
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = HttpCortex::client(&format!("http://{address}"), reqwest::Client::new());
     let request = GenerationRequest {
+        visual_candidates: Vec::new(),
         owner_id: "owner-1".into(),
         language: "en".into(),
         count: 1,
@@ -126,6 +127,7 @@ async fn language_correction_pins_the_existing_t0_model() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = HttpCortex::client(&format!("http://{address}"), reqwest::Client::new());
     let question = GeneratedQuestion {
+        visual_refs: Vec::new(),
         prompt: "Question?".into(),
         alternatives: vec![GeneratedAlternative {
             id: "a".into(),
@@ -165,6 +167,7 @@ async fn uploads_original_media_and_selection_fields_to_the_cortex_files_bridge(
     let client = HttpCortex::client(&format!("http://{address}"), reqwest::Client::new());
     let pdf_bytes = b"%PDF-1.4\noriginal selected PDF bytes".to_vec();
     let request = GenerationRequest {
+        visual_candidates: Vec::new(),
         owner_id: "owner-1".into(),
         language: "en".into(),
         count: 1,
@@ -231,6 +234,7 @@ async fn unusable_arrays_keep_received_status_and_ids_for_both_pinned_model_path
         let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
         let client = HttpCortex::client(&format!("http://{address}"), reqwest::Client::new());
         let request = GenerationRequest {
+            visual_candidates: Vec::new(),
             owner_id: "owner-1".into(),
             language: "en".into(),
             count: 1,

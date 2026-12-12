@@ -440,3 +440,71 @@ async fn reports_owner_render_jobs_and_dataset_queries_never_send_privileged_key
 
     server.abort();
 }
+
+#[tokio::test]
+async fn report_visual_field_scope_is_captured_and_legacy_rows_do_not_inherit_new_semantics() {
+    use axum::extract::State;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    async fn page(State(mode): State<Arc<AtomicU8>>) -> axum::Json<Value> {
+        let state = mode.load(Ordering::SeqCst);
+        let mut body = serde_json::json!({"rows":[{"month":"January","revenue":100},{"month":"February","revenue":250}],"offset":0,"total_rows":2,"visibility":"public","applied_filters":{},"title":"Revenue","description":"Synthetic monthly aggregates","language":"en","equation":"sum of monthly revenue","visual":{"template_id":"source-bar","template_version":1,"mapping":{"category":["month"],"value":["revenue"]},"config":{}},"lineage":{"calculation_id":"monthly-revenue","calculation_version":1,"inputs":[],"source_watermark":{},"filters":{},"calculated_at":"2026-12-12T00:00:00Z"}});
+        if state > 0 {
+            body["fields"] = serde_json::json!([{"name":"month","label":"Month","type":"string","role":"dimension","missing_means":"no_data"},{"name":"revenue","label":if state==2{"Cost"}else{"Revenue"},"type":"float","role":"measure","unit":"USD","missing_means":"no_data"}]);
+        }
+        axum::Json(body)
+    }
+    let mode = Arc::new(AtomicU8::new(0));
+    let app = Router::new()
+        .route(
+            "/projects/{project}/reports/{report}/datasets/{dataset}",
+            get(page),
+        )
+        .with_state(mode.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = HttpReports::client(&base, reqwest::Client::new());
+    let legacy = client
+        .fetch_report_dataset("fixture-owner", "demo", "revenue", "monthly")
+        .await
+        .unwrap();
+    assert!(legacy.visual_context.is_none());
+    mode.store(1, Ordering::SeqCst);
+    let captured = client
+        .fetch_report_dataset("fixture-owner", "demo", "revenue", "monthly")
+        .await
+        .unwrap();
+    assert_eq!(legacy.bytes, captured.bytes);
+    assert_ne!(legacy.lineage_sha256, captured.lineage_sha256);
+    assert!(captured.matches_snapshot_lineage(&legacy.lineage_sha256));
+    assert!(
+        captured
+            .captured_visual_context(&legacy.lineage_sha256)
+            .is_none(),
+        "historical rows-only snapshots must remain text-only rather than acquiring today's metadata"
+    );
+    let context = captured
+        .captured_visual_context(&captured.lineage_sha256)
+        .unwrap();
+    assert_eq!(context.fields[1].label, "Revenue");
+    assert_eq!(context.fields[1].unit.as_deref(), Some("USD"));
+    assert_eq!(context.equation.as_deref(), Some("sum of monthly revenue"));
+    assert_eq!(
+        context.visual.as_ref().unwrap()["template_id"],
+        "source-bar"
+    );
+    mode.store(2, Ordering::SeqCst);
+    let relabeled = client
+        .fetch_report_dataset("fixture-owner", "demo", "revenue", "monthly")
+        .await
+        .unwrap();
+    assert_eq!(captured.bytes, relabeled.bytes);
+    assert!(
+        !relabeled.matches_snapshot_lineage(&captured.lineage_sha256),
+        "labels cannot swap under an unchanged selected snapshot"
+    );
+    task.abort();
+}

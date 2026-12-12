@@ -11,6 +11,7 @@ use crate::{
         auth::require_owner,
         catalog,
         estimates::{self, StepMeasurement},
+        generation_visuals::{self, GroundedSource},
         guardrail,
         studies::{self, SourceSummary},
     },
@@ -940,6 +941,8 @@ async fn process_job_with_worker_connection(
     .bind(job_id)
     .fetch_all(&store.db)
     .await?;
+    let mut grounded_sources = Vec::new();
+    let mut selected_sources = Vec::new();
     let mut sources = Vec::with_capacity(source_rows.len());
     let mut source_ids = Vec::with_capacity(source_rows.len());
     for row in source_rows {
@@ -1010,6 +1013,7 @@ async fn process_job_with_worker_connection(
             )
             .await;
         }
+        let mut captured_report_context = None;
         let bytes = if is_report {
             let (project, report, dataset) = match studies::parse_report_external_ref(&external_ref)
             {
@@ -1068,7 +1072,8 @@ async fn process_job_with_worker_connection(
                 || material.lineage.calculation_version
                     != row.get::<i64, _>("report_calculation_version")
                 || material.row_count != row.get::<i64, _>("report_row_count")
-                || material.lineage_sha256 != row.get::<String, _>("report_lineage_sha256")
+                || !material
+                    .matches_snapshot_lineage(&row.get::<String, _>("report_lineage_sha256"))
             {
                 return fail_job!(
                     store,
@@ -1078,6 +1083,9 @@ async fn process_job_with_worker_connection(
                 )
                 .await;
             }
+            captured_report_context = material
+                .captured_visual_context(&row.get::<String, _>("report_lineage_sha256"))
+                .cloned();
             material.bytes
         } else {
             if studies::ensure_source_blob_readable(store, caller, &job.study_id, &source)
@@ -1118,6 +1126,10 @@ async fn process_job_with_worker_connection(
             )
             .await;
         }
+        selected_sources.push((
+            source.clone(),
+            row.get::<String, _>("report_lineage_sha256"),
+        ));
         let local_text = current_source_kind == "report" || mime_type.starts_with("text/");
         if local_text {
             let (selected, selection) =
@@ -1142,6 +1154,40 @@ async fn process_job_with_worker_connection(
                 "text/csv" => "csv",
                 _ => "txt",
             };
+            let mut supplied = selected.into_bytes();
+            if let Some(context) = captured_report_context {
+                if let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&supplied) {
+                    if grounded_sources.len() < 4
+                        && let Ok(grounded) = GroundedSource::from_report(
+                            &source_id,
+                            &sha256,
+                            &rows,
+                            &context,
+                            source.is_restricted,
+                            &source.external_ref,
+                        )
+                    {
+                        grounded_sources.push(grounded);
+                    }
+                    supplied = serde_json::to_vec(
+                        &json!({"certifications_report_source":1,"rows":rows,"context":context}),
+                    )
+                    .map_err(|_| Error::unavailable())?;
+                }
+            } else if !is_report
+                && grounded_sources.len() < 4
+                && ((selection_kind == "all"
+                    && (mime_type == "text/csv"
+                        || source.filename.to_ascii_lowercase().ends_with(".csv")))
+                    || supplied.starts_with(b"|"))
+            {
+                if let Some(mut grounded) = GroundedSource::from_table_text(&source_id, &supplied) {
+                    grounded.context["original_source_sha256"] = json!(sha256);
+                    grounded.context["selection_kind"] = json!(selection_kind);
+                    grounded.context["selection_spec"] = json!(selection_spec);
+                    grounded_sources.push(grounded);
+                }
+            }
             sources.push(GenerationSource {
                 source_id: source_id.clone(),
                 filename: format!("source-{source_id}.{suffix}"),
@@ -1149,7 +1195,7 @@ async fn process_job_with_worker_connection(
                 selection,
                 selection_kind: "all".into(),
                 selection_spec: String::new(),
-                bytes: selected.into_bytes(),
+                bytes: supplied,
             });
         } else {
             let normalized_mime = mime_type.trim().to_ascii_lowercase();
@@ -1222,7 +1268,16 @@ async fn process_job_with_worker_connection(
         }
     }
 
+    let prepared_visuals =
+        tokio::task::spawn_blocking(move || generation_visuals::prepare_bounded(&grounded_sources))
+            .await
+            .map_err(|_| Error::unavailable())?;
+    let visual_candidates = prepared_visuals
+        .iter()
+        .map(|visual| serde_json::to_value(&visual.candidate).map_err(|_| Error::unavailable()))
+        .collect::<Result<Vec<_>>>()?;
     let req = GenerationRequest {
+        visual_candidates,
         owner_id: caller.user_id.clone(),
         language: job.language.clone(),
         count: job.requested_count,
@@ -1377,6 +1432,20 @@ async fn process_job_with_worker_connection(
             .await?;
             return fail_job!(store, job_id, code, message).await;
         }
+        if generated.len() != correction.questions.len()
+            || generated
+                .iter()
+                .zip(&correction.questions)
+                .any(|(old, new)| old.visual_refs != new.visual_refs)
+        {
+            return fail_job!(
+                store,
+                job_id,
+                "invalid_cortex_output",
+                "Language correction changed immutable visual references"
+            )
+            .await;
+        }
         generated = correction.questions;
         let current_status: String =
             sqlx::query_scalar("SELECT status FROM generation_jobs WHERE id = $1")
@@ -1457,6 +1526,15 @@ async fn process_job_with_worker_connection(
             )
             .await;
         }
+        if generation_visuals::select(&q.source_id, &q.visual_refs, &prepared_visuals).is_err() {
+            return fail_job!(
+                store,
+                job_id,
+                "invalid_cortex_output",
+                "Cortex returned an unavailable or unrelated visual reference"
+            )
+            .await;
+        }
         let key = q.prompt.trim().to_ascii_lowercase();
         if seen_prompts.insert(key) {
             accepted.push(q);
@@ -1469,6 +1547,22 @@ async fn process_job_with_worker_connection(
         .filter(|qid| !qid.trim().is_empty())
         .unwrap_or_else(new_id);
     let ts = now();
+    let selected_visual_sources: HashSet<_> = accepted
+        .iter()
+        .filter(|question| !question.visual_refs.is_empty())
+        .map(|question| question.source_id.as_str())
+        .collect();
+    for (source, lineage) in &selected_sources {
+        if selected_visual_sources.contains(source.id.as_str())
+            && generation_visuals::recheck_source(store, caller, &job.study_id, source, lineage)
+                .await
+                .is_err()
+        {
+            return fail_job!(store,job_id,"source_integrity_failed","Selected visual source is no longer authorized or no longer matches its captured meaning").await;
+        }
+    }
+    let mut staged_visuals = Vec::new();
+    let mut visuals_by_question = std::collections::BTreeMap::new();
     let mut doc_ids: Vec<String> = Vec::with_capacity(accepted.len());
     let mut saved_questions = Vec::with_capacity(accepted.len());
     for q in &accepted {
@@ -1479,8 +1573,28 @@ async fn process_job_with_worker_connection(
             for created_doc_id in &doc_ids {
                 guardrail::cleanup_orphan_document(store, created_doc_id).await;
             }
+            generation_visuals::compensate(store, &staged_visuals).await;
             return Err(error);
         }
+        let question_id = new_id();
+        let question_version_id = new_id();
+        let mut question_visuals = Vec::new();
+        for visual in generation_visuals::select(&q.source_id, &q.visual_refs, &prepared_visuals)? {
+            match generation_visuals::stage(store, visual).await {
+                Ok(artifact) => {
+                    question_visuals.push(artifact.id.clone());
+                    staged_visuals.push(artifact);
+                }
+                Err(error) => {
+                    for created_doc_id in &doc_ids {
+                        guardrail::cleanup_orphan_document(store, created_doc_id).await;
+                    }
+                    generation_visuals::compensate(store, &staged_visuals).await;
+                    return Err(error);
+                }
+            }
+        }
+        visuals_by_question.insert(question_id.clone(), question_visuals.clone());
         let doc_id = new_id();
         doc_ids.push(doc_id.clone());
         let payload = json!({
@@ -1489,7 +1603,7 @@ async fn process_job_with_worker_connection(
             "correct_id": q.correct_id,
             "explanation": q.explanation,
             "citation_ref": q.citation_ref,
-            "visual_ids": [],
+            "visual_ids": question_visuals,
         });
         if let Err(error) = guardrail::store_validated_document(
             store,
@@ -1503,11 +1617,12 @@ async fn process_job_with_worker_connection(
             for created_doc_id in &doc_ids {
                 guardrail::cleanup_orphan_document(store, created_doc_id).await;
             }
+            generation_visuals::compensate(store, &staged_visuals).await;
             return Err(error);
         }
         saved_questions.push((
-            new_id(),
-            new_id(),
+            question_id,
+            question_version_id,
             doc_id,
             q.source_id.clone(),
             q.citation_ref.clone(),
@@ -1658,6 +1773,10 @@ async fn process_job_with_worker_connection(
             .bind(qv_id)
             .execute(&mut *tx)
             .await?;
+            if let Some(ids)=visuals_by_question.get(question_id){for visual_id in ids {
+                let artifact=staged_visuals.iter().find(|v|v.id==*visual_id).ok_or_else(Error::unavailable)?;
+                generation_visuals::persist_in_tx(&mut tx,artifact,generation_visuals::VisualPlacement{owner:&caller.user_id,study:&job.study_id,quiz:&quiz_id,question:question_id,question_version:qv_id,quiz_version:&quiz_version_id,created_at:ts}).await?;
+            }}
             next_position += 1;
         }
 
@@ -1743,12 +1862,14 @@ async fn process_job_with_worker_connection(
             for doc_id in &doc_ids {
                 guardrail::cleanup_orphan_document(store, doc_id).await;
             }
+            generation_visuals::compensate(store, &staged_visuals).await;
             return get_job(store, caller, job_id).await;
         }
         Err(error) => {
             for doc_id in &doc_ids {
                 guardrail::cleanup_orphan_document(store, doc_id).await;
             }
+            generation_visuals::compensate(store, &staged_visuals).await;
             return Err(error);
         }
     }
