@@ -2625,3 +2625,293 @@ async fn manual_first_is_durable_and_expired_drafts_cannot_be_resurrected() {
     .await;
     assert_eq!(status, StatusCode::GONE);
 }
+
+#[tokio::test]
+async fn neutral_preview_single_edit_and_learner_projections_strip_legacy_answer_metadata() {
+    let (app, store, _) = setup_app().await;
+    let (status, study) = call(
+        &app,
+        "POST",
+        "/studies",
+        "author-safe",
+        None,
+        Some(json!({"title":"Projection fixture"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = study["id"].as_str().unwrap();
+    let (status, question) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/questions"),
+        "author-safe",
+        None,
+        Some(json!({
+            "language":"en","prompt":"Harmless fixture question?",
+            "alternatives":[{"id":"a","text":"First option"},{"id":"b","text":"Second option"}],
+            "correct_id":"a","explanation":"Authorized completed review explanation"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let qid = question["id"].as_str().unwrap();
+    let version = question["version_id"].as_str().unwrap();
+    let original_doc_id: String =
+        sqlx::query_scalar("SELECT couch_doc_id FROM question_versions WHERE id=$1")
+            .bind(version)
+            .fetch_one(&store.db)
+            .await
+            .unwrap();
+    let mut doc = store.docs.get(&original_doc_id).await.unwrap();
+    doc["alternatives"][0]["correct"] = json!(true);
+    doc["alternatives"][0]["is_correct"] = json!(true);
+    doc["alternatives"][0]["explanation"] = json!("PRIVATE-LEGACY-MARKER");
+    doc["alternatives"][0]["metadata"] =
+        json!({"answer":true,"private_citation":"PRIVATE-LEGACY-MARKER"});
+    let legacy_doc_id = format!("legacy-projection-{}", certifications_api::dal::new_id());
+    store
+        .docs
+        .put_immutable(&legacy_doc_id, &doc)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE question_versions SET couch_doc_id=$1 WHERE id=$2")
+        .bind(&legacy_doc_id)
+        .bind(version)
+        .execute(&store.db)
+        .await
+        .unwrap();
+
+    let assert_choices = |value: &Value| {
+        assert_eq!(
+            value,
+            &json!([{"id":"a","text":"First option"},{"id":"b","text":"Second option"}])
+        );
+    };
+    let (status, preview) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}/questions?view=preview"),
+        "author-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let item = &preview["items"][0];
+    assert_eq!(item["version_id"], version);
+    for key in ["correct_id", "explanation", "citation_ref"] {
+        assert!(item.get(key).is_none(), "{key}");
+    }
+    assert_choices(&item["alternatives"]);
+    assert!(!preview.to_string().contains("PRIVATE-LEGACY-MARKER"));
+    let (status, selected) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}/questions/{qid}"),
+        "author-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(selected["id"], qid);
+    assert_eq!(selected["version_id"], version);
+    assert_eq!(selected["correct_id"], "a");
+    assert_eq!(
+        selected["explanation"],
+        "Authorized completed review explanation"
+    );
+    assert!(selected.get("items").is_none());
+    assert_choices(&selected["alternatives"]);
+    for endpoint in [
+        format!("/studies/{sid}/questions?view=preview"),
+        format!("/studies/{sid}/questions/{qid}"),
+    ] {
+        let (status, _) = call(&app, "GET", &endpoint, "other-user", Some("1"), None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "Administrator flag must not bypass owner isolation"
+        );
+    }
+    let (status, _) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}/questions/not-a-member"),
+        "author-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}/questions?view=unknown"),
+        "author-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, published) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/publication"),
+        "author-safe",
+        None,
+        Some(json!({"tags":["fixture"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let quiz = published["id"].as_str().unwrap();
+    let (status, public) = call(
+        &app,
+        "GET",
+        &format!("/quizzes/{quiz}"),
+        "learner-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_choices(&public["questions"][0]["alternatives"]);
+    assert!(!public.to_string().contains("PRIVATE-LEGACY-MARKER"));
+    let (status, catalog) = call(
+        &app,
+        "GET",
+        "/catalog/questions",
+        "learner-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_choices(&catalog["items"][0]["alternatives"]);
+    assert!(!catalog.to_string().contains("PRIVATE-LEGACY-MARKER"));
+    let (status, attempt) = call(
+        &app,
+        "POST",
+        &format!("/quizzes/{quiz}/attempts"),
+        "learner-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_choices(&attempt["questions"][0]["alternatives"]);
+    assert!(!attempt.to_string().contains("PRIVATE-LEGACY-MARKER"));
+    assert!(attempt["questions"][0].get("correct_id").is_none());
+    assert!(attempt["questions"][0].get("explanation").is_none());
+    let attempt_id = attempt["id"].as_str().unwrap();
+    let (status, _) = call(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}/results"),
+        "learner-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, taking) = call(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}"),
+        "learner-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_choices(&taking["questions"][0]["alternatives"]);
+    let (status, _) = call(
+        &app,
+        "PUT",
+        &format!("/attempts/{attempt_id}/answers/{qid}"),
+        "learner-safe",
+        None,
+        Some(json!({"selected_option_id":"a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, result) = call(
+        &app,
+        "POST",
+        &format!("/attempts/{attempt_id}/submit"),
+        "learner-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["score_correct"], 1);
+    assert_eq!(result["questions"][0]["correct_id"], "a");
+    assert_eq!(
+        result["questions"][0]["explanation"],
+        "Authorized completed review explanation"
+    );
+    assert_choices(&result["questions"][0]["alternatives"]);
+    assert!(!result.to_string().contains("PRIVATE-LEGACY-MARKER"));
+    let (status, review) = call(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}/results"),
+        "learner-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(review["questions"][0]["correct_id"], "a");
+    assert_choices(&review["questions"][0]["alternatives"]);
+
+    let (status, _) = call(
+        &app,
+        "PATCH",
+        &format!("/studies/{sid}/questions/{qid}"),
+        "author-safe",
+        None,
+        Some(json!({"expected_version_id":"stale-version","prompt":"Should not be written"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, current) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}/questions/{qid}"),
+        "author-safe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["version_id"], version);
+    let (status, changed) = call(
+        &app,
+        "PATCH",
+        &format!("/studies/{sid}/questions/{qid}"),
+        "author-safe",
+        None,
+        Some(json!({"expected_version_id":version,"prompt":"An explicit owner edit"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(changed["version_id"], version);
+    let (status, _) = call(
+        &app,
+        "PATCH",
+        &format!("/studies/{sid}/questions/{qid}"),
+        "author-safe",
+        None,
+        Some(json!({"expected_version_id":version,"prompt":"Stale second write"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        store.docs.get(&legacy_doc_id).await.unwrap()["alternatives"][0]["correct"],
+        true,
+        "Read projection never rewrites canonical historical documents"
+    );
+}
