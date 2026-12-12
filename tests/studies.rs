@@ -748,6 +748,7 @@ async fn reports_picker_and_report_source_enforce_permissions_and_unconfigured_5
             Box::pin(async move {
                 if user_id == "u1" && project == "proj1" && report == "rep1" && dataset == "data1" {
                     Ok(ReportDatasetMaterial {
+                        visual_context: None,
                         bytes: br#"[{"count":2,"name":"one"}]"#.to_vec(),
                         is_restricted: true,
                         row_count: 1,

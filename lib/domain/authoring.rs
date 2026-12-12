@@ -569,6 +569,25 @@ async fn write_new_quiz_version_in_tx(
     .bind(quiz_id)
     .fetch_one(&mut **tx)
     .await?;
+    // A new manual quiz inherits its chosen study title. Later draft
+    // revisions retain the current quiz title, including a customized one;
+    // historical immutable snapshots are never renamed.
+    let titles = sqlx::query(
+        "SELECT v.title AS current_title, s.title AS study_title
+         FROM quizzes q
+         LEFT JOIN quiz_versions v ON v.id=q.active_version_id AND v.quiz_id=q.id
+         LEFT JOIN studies s ON s.id=q.study_id AND s.owner_id=q.owner_id
+         WHERE q.id=$1",
+    )
+    .bind(quiz_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let current_title: Option<String> = titles.try_get("current_title")?;
+    let study_title: Option<String> = titles.try_get("study_title")?;
+    let title = current_title
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| study_title.filter(|title| !title.trim().is_empty()))
+        .unwrap_or_else(|| format!("Study Quiz v{next_ver}"));
     let qver_id = reserved_id.map(str::to_string).unwrap_or_else(new_id);
     let ts = now();
     sqlx::query(
@@ -577,7 +596,7 @@ async fn write_new_quiz_version_in_tx(
     .bind(&qver_id)
     .bind(quiz_id)
     .bind(next_ver)
-    .bind(format!("Study Quiz v{next_ver}"))
+    .bind(title)
     .bind(ts)
     .execute(&mut **tx)
     .await?;

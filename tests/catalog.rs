@@ -93,6 +93,7 @@ impl ReportsClient for MockReports {
         let restricted = self.restricted.load(Ordering::SeqCst);
         Box::pin(async move {
             Ok(ReportDatasetMaterial {
+                visual_context: None,
                 bytes: b"[]".to_vec(),
                 is_restricted: restricted,
                 row_count: 0,
