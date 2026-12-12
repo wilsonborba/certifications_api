@@ -248,39 +248,6 @@ async fn load_owned_study_quiz(
     Ok((owner_id, quiz_id.filter(|s| !s.is_empty())))
 }
 
-async fn ensure_study_quiz(
-    store: &Store,
-    owner_id: &str,
-    study_id: &str,
-    existing_quiz_id: Option<String>,
-) -> Result<String> {
-    if let Some(qid) = existing_quiz_id {
-        return Ok(qid);
-    }
-    let qid = new_id();
-    let ts = now();
-    let mut tx = store.db.begin().await?;
-    sqlx::query(
-        "INSERT INTO quizzes(id, owner_id, study_id, visibility, origin, active_version_id, created_at, updated_at)
-         VALUES($1, $2, $3, 'private', $4, '', $5, $5)",
-    )
-    .bind(&qid)
-    .bind(owner_id)
-    .bind(study_id)
-    .bind(ORIGIN_CREATOR)
-    .bind(ts)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("UPDATE studies SET quiz_id = $1, updated_at = $2 WHERE id = $3")
-        .bind(&qid)
-        .bind(ts)
-        .bind(study_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(qid)
-}
-
 async fn ensure_study_quiz_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     owner_id: &str,
@@ -529,6 +496,26 @@ async fn write_new_quiz_version(
     expected_active_version_id: Option<&str>,
 ) -> Result<String> {
     let mut tx = store.db.begin().await?;
+    let study_id: Option<String> = sqlx::query_scalar("SELECT study_id FROM quizzes WHERE id=$1")
+        .bind(quiz_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+    if let Some(study_id) = study_id {
+        let lock = if store.postgres() {
+            "SELECT quiz_id FROM studies WHERE id=$1 FOR UPDATE"
+        } else {
+            "SELECT quiz_id FROM studies WHERE id=$1"
+        };
+        let current: String = sqlx::query_scalar(lock)
+            .bind(study_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(Error::missing)?;
+        if current != quiz_id {
+            return Err(Error::conflict("quiz_version_changed: Study quiz changed"));
+        }
+    }
     let query = if store.postgres() {
         "SELECT active_version_id FROM quizzes WHERE id = $1 FOR UPDATE"
     } else {
@@ -557,6 +544,7 @@ async fn write_new_quiz_version_in_tx(
     items: &[QuizQuestionMembership],
     reserved_id: Option<&str>,
 ) -> Result<String> {
+    crate::domain::lifecycle::require_draft(store, tx, quiz_id).await?;
     // First durable membership makes manual/reused work resumable. Never revive an expired draft.
     if !items.is_empty() {
         let study_id: Option<String> =
@@ -763,6 +751,7 @@ pub async fn reuse_public_question_versions(
             .await?
             .ok_or_else(Error::missing)?;
         require_owner(caller, &quiz.get::<String, _>("owner_id"))?;
+        crate::domain::lifecycle::require_draft(store, &mut tx, &quiz_id).await?;
         let (version_id, items) = current_quiz_version_questions_in_tx(&mut tx, &quiz_id).await?;
         (quiz_id, version_id, items)
     } else {
@@ -834,6 +823,7 @@ pub async fn reuse_public_question_versions(
     };
     let quiz_version_id =
         write_new_quiz_version_in_tx(store, &mut tx, &quiz_id, &memberships, None).await?;
+    crate::domain::lifecycle::observe_exact_versions(&mut tx, &caller.user_id, &quiz_id).await?;
     tx.commit().await?;
     Ok(ReuseQuestionsResult {
         quiz_id,
@@ -860,7 +850,7 @@ pub async fn create_question(
             "visual_spec_unsupported: inline visual_spec is obsolete; use visual jobs workflow",
         ));
     }
-    let (owner_id, existing_quiz) = load_owned_study_quiz(store, caller, study_id).await?;
+    let (owner_id, _existing_quiz) = load_owned_study_quiz(store, caller, study_id).await?;
     let language = input.language.unwrap_or_else(|| "en".into());
     validate_question_fields(
         &language,
@@ -903,13 +893,21 @@ pub async fn create_question(
     )
     .await?;
 
-    let quiz_id = ensure_study_quiz(store, &owner_id, study_id, existing_quiz).await?;
     let question_id = new_id();
     let qv_id = new_id();
     let ts = now();
-
     if let Err(err) = async {
-        let mut tx = store.db.begin().await?;
+        let mut tx=store.db.begin().await?;
+        let study_query=if store.postgres(){"SELECT owner_id,quiz_id FROM studies WHERE id=$1 FOR UPDATE"}else{"SELECT owner_id,quiz_id FROM studies WHERE id=$1"};
+        let row=sqlx::query(study_query).bind(study_id).fetch_optional(&mut *tx).await?.ok_or_else(Error::missing)?;
+        require_owner(caller,&row.get::<String,_>("owner_id"))?;
+        let current:String=row.get("quiz_id");
+        if current.is_empty(){
+          let jobs:i64=sqlx::query_scalar("SELECT COUNT(*) FROM generation_jobs WHERE study_id=$1 AND status IN ('queued','running')").bind(study_id).fetch_one(&mut *tx).await?;
+          if jobs>0{return Err(Error::conflict("generation_in_progress: Finish or stop generation before adding manual questions"));}
+        }
+        let quiz_id=if current.is_empty(){ensure_study_quiz_in_tx(&mut tx,&owner_id,study_id).await?}else{current};
+        crate::domain::lifecycle::require_draft(store,&mut tx,&quiz_id).await?;
         sqlx::query(
             "INSERT INTO questions(id, owner_id, origin, created_at) VALUES($1, $2, $3, $4)",
         )
@@ -945,31 +943,17 @@ pub async fn create_question(
             .execute(&mut *tx)
             .await?;
         }
+
+        let (_,mut memberships)=current_quiz_version_questions_in_tx(&mut tx,&quiz_id).await?;
+        memberships.push(QuizQuestionMembership {question_id:question_id.clone(),question_version_id:qv_id.clone(),source_scope:"unclassified".into(),origin_quiz_id:None,origin_quiz_version_id:None});
+        write_new_quiz_version_in_tx(store,&mut tx,&quiz_id,&memberships,None).await?;
+        crate::domain::lifecycle::record_knowledge(&mut tx,&caller.user_id,&quiz_id,"manual_answer",Some(&qv_id)).await?;
         tx.commit().await?;
-        Ok::<_, Error>(())
-    }
-    .await
-    {
-        guardrail::cleanup_orphan_document(store, &doc_id).await;
+        Ok::<_,Error>(())
+    }.await {
+        guardrail::cleanup_orphan_document(store,&doc_id).await;
         return Err(err);
     }
-
-    let (expected_active_version_id, mut existing_items) =
-        current_quiz_version_questions(store, &quiz_id).await?;
-    existing_items.push(QuizQuestionMembership {
-        question_id: question_id.clone(),
-        question_version_id: qv_id.clone(),
-        source_scope: "unclassified".into(),
-        origin_quiz_id: None,
-        origin_quiz_version_id: None,
-    });
-    write_new_quiz_version(
-        store,
-        &quiz_id,
-        &existing_items,
-        expected_active_version_id.as_deref(),
-    )
-    .await?;
 
     load_question_detail(store, &question_id, &qv_id).await
 }
@@ -1017,6 +1001,7 @@ pub async fn update_question(
         .await?
         .ok_or_else(Error::missing)?;
     require_owner(caller, &quiz.get::<String, _>("owner_id"))?;
+    crate::domain::lifecycle::require_draft(store, &mut tx, &quiz_id).await?;
     let (_, items) = current_quiz_version_questions_in_tx(&mut tx, &quiz_id).await?;
     let current_membership = items
         .iter()
@@ -1151,6 +1136,7 @@ pub async fn update_question(
             }
         }
         write_new_quiz_version_in_tx(store, &mut tx, &quiz_id, &next_items, None).await?;
+    crate::domain::lifecycle::record_knowledge(&mut tx,&caller.user_id,&quiz_id,"manual_answer",Some(&new_qv_id)).await?;
         Ok::<(), Error>(())
     }
     .await;
@@ -1232,6 +1218,9 @@ pub async fn import_csv(
     csv_text: &str,
     confirm: bool,
 ) -> Result<CsvImportResult> {
+    let mut edit_tx = store.db.begin().await?;
+    crate::domain::lifecycle::lock_editable_study(store, &mut edit_tx, study_id, caller).await?;
+    edit_tx.commit().await?;
     let (_owner_id, _quiz_id) = load_owned_study_quiz(store, caller, study_id).await?;
     let mut lines = csv_text.lines().map(str::trim).filter(|l| !l.is_empty());
     let header_line = lines
@@ -1374,6 +1363,9 @@ pub async fn prepare_question_visual_job(
     question_id: &str,
     input: PrepareVisualJobInput,
 ) -> Result<PreparedVisualJobOutcome> {
+    let mut edit_tx = store.db.begin().await?;
+    crate::domain::lifecycle::lock_editable_study(store, &mut edit_tx, study_id, caller).await?;
+    edit_tx.commit().await?;
     let lifecycle =
         sqlx::query("SELECT owner_id, quiz_id, status, expires_at FROM studies WHERE id = $1")
             .bind(study_id)
@@ -2129,6 +2121,7 @@ async fn upload_question_visual_locked(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(Error::missing)?;
+    crate::domain::lifecycle::require_draft(store, &mut tx, &quiz_id).await?;
     let quiz_visibility: String = quiz_row.get("visibility");
     if quiz_visibility == "public" {
         return Err(Error::conflict(
@@ -2136,6 +2129,7 @@ async fn upload_question_visual_locked(
         ));
     }
 
+    crate::domain::lifecycle::require_draft(store, &mut tx, &quiz_id).await?;
     let (_, items) = current_quiz_version_questions_in_tx(&mut tx, &quiz_id).await?;
     let item = match items.iter().find(|item| item.question_id == question_id) {
         Some(it) => it,
@@ -2539,11 +2533,13 @@ pub async fn admin_override_quiz_origin(
         return Err(Error::forbidden("admin_required: Admin access required"));
     }
     validate_origin_value(origin)?;
+    let mut tx = store.db.begin().await?;
+    crate::domain::lifecycle::require_draft(store, &mut tx, quiz_id).await?;
     let res = sqlx::query("UPDATE quizzes SET origin = $1, updated_at = $2 WHERE id = $3")
         .bind(origin)
         .bind(now())
         .bind(quiz_id)
-        .execute(&store.db)
+        .execute(&mut *tx)
         .await?;
     if res.rows_affected() == 0 {
         return Err(Error::missing());
@@ -2561,9 +2557,10 @@ pub async fn admin_override_quiz_origin(
         )
         .bind(origin)
         .bind(quiz_id)
-        .execute(&store.db)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -2626,4 +2623,108 @@ mod question_visual_schema_tests {
             .is_err()
         );
     }
+}
+
+pub async fn require_answer_access(
+    store: &Store,
+    caller: &CallerIdentity,
+    study_id: &str,
+    projected: &[AuthorQuestion],
+) -> Result<()> {
+    let (_, qid) = load_owned_study_quiz(store, caller, study_id).await?;
+    let Some(qid) = qid else {
+        return Ok(());
+    };
+    let mut tx = store.db.begin().await?;
+    crate::domain::lifecycle::require_draft(store, &mut tx, &qid).await?;
+    if projected.is_empty() {
+        tx.commit().await?;
+        return Ok(());
+    }
+    crate::domain::lifecycle::observe_exact_versions(&mut tx, &caller.user_id, &qid).await?;
+    if !crate::domain::lifecycle::knowledge(&mut tx, &caller.user_id, &qid).await? {
+        return Err(Error(axum::http::StatusCode::PRECONDITION_REQUIRED,"answer_reveal_confirmation_required: Explicit consent is required before accessing draft answer keys".into()));
+    }
+    let (_, current) = current_quiz_version_questions_in_tx(&mut tx, &qid).await?;
+    crate::domain::lifecycle::lock_versions(
+        store,
+        &mut tx,
+        &projected
+            .iter()
+            .map(|q| q.version_id.clone())
+            .collect::<Vec<_>>(),
+    )
+    .await?;
+    for item in projected {
+        if !current
+            .iter()
+            .any(|v| v.question_id == item.id && v.question_version_id == item.version_id)
+        {
+            return Err(Error::conflict(
+                "question_version_changed: Reload the selected question",
+            ));
+        }
+        crate::domain::lifecycle::record_knowledge(
+            &mut tx,
+            &caller.user_id,
+            &qid,
+            "explicit_reveal",
+            Some(&item.version_id),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevealAnswerInput {
+    pub expected_version_id: String,
+    pub acknowledge_practice_only: bool,
+}
+pub async fn reveal_answer(
+    store: &Store,
+    caller: &CallerIdentity,
+    study_id: &str,
+    question_id: &str,
+    input: RevealAnswerInput,
+) -> Result<AuthorQuestion> {
+    if !input.acknowledge_practice_only {
+        return Err(Error::unprocessable(
+            "practice_acknowledgement_required: Confirm permanent practice-only eligibility before revealing answers",
+        ));
+    }
+    let (_, qid) = load_owned_study_quiz(store, caller, study_id).await?;
+    let qid = qid.ok_or_else(Error::missing)?;
+    let result = get_study_question_for_edit(store, caller, study_id, question_id).await?;
+    let mut tx = store.db.begin().await?;
+    crate::domain::lifecycle::require_draft(store, &mut tx, &qid).await?;
+    let (_, items) = current_quiz_version_questions_in_tx(&mut tx, &qid).await?;
+    let item = items
+        .into_iter()
+        .find(|i| i.question_id == question_id)
+        .ok_or_else(Error::missing)?;
+    if item.question_version_id != input.expected_version_id {
+        return Err(Error::conflict(
+            "question_version_changed: Reload the selected question before revealing its answer",
+        ));
+    }
+    crate::domain::lifecycle::lock_versions(
+        store,
+        &mut tx,
+        std::slice::from_ref(&item.question_version_id),
+    )
+    .await?;
+    crate::domain::lifecycle::record_knowledge(
+        &mut tx,
+        &caller.user_id,
+        &qid,
+        "explicit_reveal",
+        Some(&item.question_version_id),
+    )
+    .await?;
+    // The immutable result was read before this transaction; the membership identity
+    // was rechecked under lock before committing disclosure authority.
+    tx.commit().await?;
+    Ok(result)
 }

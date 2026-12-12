@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod cortex;
 pub mod documents;
+pub mod embeddings;
 pub mod fsm;
 pub mod reports;
 pub mod scanner;
@@ -19,7 +20,7 @@ pub(crate) enum DatabaseBackend {
     Sqlite,
 }
 
-pub const SQLITE_MIGRATIONS: [&str; 22] = [
+pub const SQLITE_MIGRATIONS: [&str; 24] = [
     include_str!("../../migrations/001_v2_schema.sql"),
     include_str!("../../tests/sqlite/002_v2_studies_sources.sql"),
     include_str!("../../tests/sqlite/003_v2_generation_events.sql"),
@@ -42,6 +43,8 @@ pub const SQLITE_MIGRATIONS: [&str; 22] = [
     include_str!("../../tests/sqlite/021_v2_generation_launch_intent.sql"),
     include_str!("../../tests/sqlite/022_v2_manual_study_lifecycle.sql"),
     include_str!("../../tests/sqlite/023_v2_generation_provider_outcomes.sql"),
+    include_str!("../../tests/sqlite/024_v2_quiz_lifecycle_answer_knowledge.sql"),
+    include_str!("../../tests/sqlite/025_v2_public_question_embeddings.sql"),
 ];
 
 #[derive(Clone)]
@@ -55,6 +58,7 @@ pub struct Store {
     pub fsm: Arc<dyn fsm::FsmClient>,
     pub scanner: Arc<dyn scanner::VirusScanner>,
     pub cortex: Arc<dyn cortex::CortexClient>,
+    pub embeddings: Arc<dyn embeddings::EmbeddingClient>,
     pub reports: Arc<dyn reports::ReportsClient>,
 }
 
@@ -110,6 +114,9 @@ impl Store {
                 Some(std::path::PathBuf::from(&settings.clamav.certs_dir)),
             )),
             cortex: cortex::HttpCortex::client(&settings.cortex_url, http.clone()),
+            embeddings: embeddings::HttpEmbeddings::configured(
+                &crate::core::public_search_embedding_url(),
+            ),
             reports: reports::HttpReports::client(&settings.reports_url, http),
         })
     }
@@ -138,6 +145,7 @@ impl Store {
             fsm: fsm::MemoryFsm::new(),
             scanner: Arc::new(CleanFixtureScanner),
             cortex: Arc::new(cortex::DisabledCortex),
+            embeddings: Arc::new(embeddings::DisabledEmbedding),
             reports: Arc::new(reports::DisabledReports),
         }
     }

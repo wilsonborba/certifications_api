@@ -34,13 +34,16 @@ const TABLES: [&str; 22] = [
     "owner_activity",
 ];
 
-const EXTRA_TABLES: [&str; 8] = [
+const EXTRA_TABLES: [&str; 11] = [
+    "quiz_answer_knowledge",
+    "question_answer_knowledge",
     "attempt_statistics",
     "estimation_statistics",
     "certificate_holders",
     "certificates",
     "cleanup_tasks",
     "public_question_search",
+    "public_question_embeddings",
     "question_version_visual_refs",
     "question_visual_report_sources",
 ];
@@ -52,7 +55,9 @@ async fn migrations_apply_cleanly_rerun_safely_and_have_no_json_or_array_columns
         let rerun: String = migration
             .lines()
             .filter(|l| {
-                !l.starts_with("ALTER TABLE studies ADD COLUMN ")
+                !l.starts_with("ALTER TABLE public_question_search ADD COLUMN ")
+                    && !l.starts_with("ALTER TABLE attempts ADD COLUMN ")
+                    && !l.starts_with("ALTER TABLE studies ADD COLUMN ")
                     && !l.starts_with("ALTER TABLE sources ADD COLUMN ")
                     && !l.starts_with("ALTER TABLE generation_jobs ADD COLUMN ")
                     && !l.starts_with("ALTER TABLE generation_job_sources ADD COLUMN ")

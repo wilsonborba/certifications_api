@@ -82,6 +82,9 @@ async fn main() -> anyhow::Result<()> {
     let generation_worker = tokio::spawn(
         certifications_api::domain::generations::run_queue_worker(store.clone()),
     );
+    let semantic_worker = tokio::spawn(certifications_api::domain::semantic_search::run_worker(
+        store.clone(),
+    ));
     let quotas = certifications_api::domain::quotas::QuotaCache::default();
     let _ = quotas.refresh_from_db(&store).await;
     let sig_dir = std::path::PathBuf::from(&settings.clamav.signatures_dir);
@@ -111,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
     .await;
     freshclam_task.abort();
     generation_worker.abort();
+    semantic_worker.abort();
     res?;
     Ok(())
 }
