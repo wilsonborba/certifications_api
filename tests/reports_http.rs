@@ -158,7 +158,6 @@ async fn report_source_uses_existing_authorized_dataset_route_and_only_canonical
 
     let client = HttpReports::client(
         &format!("http://{address}/apps/reports/v1"),
-        "",
         reqwest::Client::new(),
     );
     let material = client
@@ -193,7 +192,6 @@ async fn report_picker_uses_caller_scoped_descriptors_and_hides_unreadable_datas
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = HttpReports::client(
         &format!("http://{address}/apps/reports/v1"),
-        "",
         reqwest::Client::new(),
     );
 
@@ -240,7 +238,6 @@ async fn report_source_fetches_all_pages_under_limit_rejects_lineage_drift_and_c
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = HttpReports::client(
             &format!("http://{address}/apps/reports/v1"),
-            "",
             reqwest::Client::new(),
         );
 
@@ -266,7 +263,7 @@ async fn report_source_fetches_all_pages_under_limit_rejects_lineage_drift_and_c
 }
 
 #[tokio::test]
-async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not() {
+async fn reports_owner_render_jobs_and_dataset_queries_never_send_privileged_keys() {
     use axum::routing::post;
     use certifications_api::dal::reports::CreateRenderJobInput;
     use std::collections::BTreeMap;
@@ -285,7 +282,7 @@ async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not
 
     let app = Router::new()
         .route(
-            "/apps/reports/v1/render_jobs",
+            "/apps/reports/v1/me/render_jobs",
             post({
                 let state = auth_seen.clone();
                 move |headers: HeaderMap, Json(body): Json<CreateRenderJobInput>| {
@@ -307,7 +304,7 @@ async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not
                                 "template_version": body.template_version,
                                 "mapping": body.mapping,
                                 "config": body.config,
-                                "rows": body.rows,
+                                "rows": [{"a":1}],
                                 "width": body.width,
                                 "height": body.height,
                                 "scale": body.scale,
@@ -321,7 +318,7 @@ async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not
             }),
         )
         .route(
-            "/apps/reports/v1/render_jobs/{id}",
+            "/apps/reports/v1/me/render_jobs/{id}",
             axum::routing::delete({
                 let state = auth_seen.clone();
                 move |headers: HeaderMap, Path(_id): Path<String>| {
@@ -382,7 +379,6 @@ async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not
 
     let client = HttpReports::client(
         &format!("http://{address}/apps/reports/v1"),
-        "trusted-reports-secret-999",
         reqwest::Client::new(),
     );
 
@@ -391,7 +387,13 @@ async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not
         template_version: 1,
         mapping: BTreeMap::new(),
         config: json!({}),
-        rows: vec![json!({"x": 1})],
+        source: certifications_api::dal::reports::RenderSource {
+            project: "p".into(),
+            report: "r".into(),
+            dataset: "d".into(),
+            filters: BTreeMap::new(),
+            lang: Some("en".into()),
+        },
         width: 800,
         height: 600,
         scale: 2,
@@ -406,7 +408,7 @@ async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not
     assert_eq!(desc.job_id, "job-123");
     assert_eq!(
         auth_seen_clone.render_job_key.lock().unwrap().as_deref(),
-        Some("trusted-reports-secret-999")
+        None
     );
     assert_eq!(
         auth_seen_clone.render_job_user.lock().unwrap().as_deref(),
@@ -419,7 +421,7 @@ async fn reports_render_job_sends_trusted_service_key_and_dataset_query_does_not
         .unwrap();
     assert_eq!(
         auth_seen_clone.delete_job_key.lock().unwrap().as_deref(),
-        Some("trusted-reports-secret-999")
+        None
     );
     assert_eq!(
         auth_seen_clone.delete_job_user.lock().unwrap().as_deref(),

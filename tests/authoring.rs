@@ -113,7 +113,14 @@ impl ReportsClient for MockReports {
         _project: &'a str,
         _report: &'a str,
     ) -> BoxFuture<'a, CoreResult<ReportPickerItem>> {
-        Box::pin(async { Err(CoreError::missing()) })
+        Box::pin(async {
+            Ok(ReportPickerItem {
+                project: "p".into(),
+                report: "r".into(),
+                title: "Fixture".into(),
+                is_restricted: false,
+            })
+        })
     }
     fn list_readable_datasets<'a>(
         &'a self,
@@ -156,7 +163,7 @@ impl ReportsClient for MockReports {
             template_version: input.template_version,
             mapping: input.mapping.clone(),
             config: input.config.clone(),
-            rows: input.rows.clone(),
+            rows: vec![json!({"label":"A","val":10})],
             width: input.width,
             height: input.height,
             scale: input.scale,
@@ -193,7 +200,6 @@ fn test_settings() -> Settings {
         cortex_url: String::new(),
         reports_url: String::new(),
         gateway_url: String::new(),
-        reports_service_key: String::new(),
         certifications_service_key: String::new(),
         clamav: Default::default(),
     }
@@ -263,6 +269,11 @@ async fn setup_app() -> (Router, Store, Arc<MemoryFsm>) {
         signatures: Default::default(),
     });
     (app, store, fsm)
+}
+
+async fn attach_render_source(store: &Store, study_id: &str) {
+    sqlx::query("INSERT INTO sources(id,owner_id,study_id,filename,mime_type,size_bytes,source_kind,status,selection_kind,selection_spec,is_restricted,external_ref,created_at,updated_at) SELECT $1,owner_id,id,'Dataset','text/plain',0,'report','ready','all','',0,'p/r/d',1,1 FROM studies WHERE id=$2")
+        .bind(certifications_api::dal::new_id()).bind(study_id).execute(&store.db).await.unwrap();
 }
 
 async fn call(
@@ -396,6 +407,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     // Ordinary caller cannot supply origin in payload.
     let (st, _) = call(
@@ -471,6 +483,37 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
+    // Reject caller rows and unrelated dataset locators before Reports.
+    let request = json!({"template_id":"chart_template","template_version":1,"mapping":{},"config":{},"source":{"project":"p","report":"r","dataset":"unrelated"}});
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{sid}/questions/{qid}/visual_jobs"),
+            "author-1",
+            None,
+            Some(request.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut arbitrary = request;
+    arbitrary["source"]["dataset"] = json!("d");
+    arbitrary["rows"] = json!([{"unauthorized":1}]);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{sid}/questions/{qid}/visual_jobs"),
+            "author-1",
+            None,
+            Some(arbitrary)
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     // Stage 1: Prepare visual render job through Reports descriptor API.
     let (st, prep) = call(
         &app,
@@ -483,7 +526,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
             "template_version": 1,
             "mapping": { "x": ["label"], "y": ["val"] },
             "config": {},
-            "rows": [{ "label": "A", "val": 10 }],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -931,7 +974,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
 
 #[tokio::test]
 async fn csv_import_previews_and_never_silently_imports_invalid_rows() {
-    let (app, _store, _fsm) = setup_app().await;
+    let (app, store, _fsm) = setup_app().await;
 
     let (st, study) = call(
         &app,
@@ -944,6 +987,7 @@ async fn csv_import_previews_and_never_silently_imports_invalid_rows() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let mixed_csv = "\
 language,prompt,option_a,option_b,option_c,option_d,correct_option,explanation,citation_ref
@@ -1013,6 +1057,7 @@ async fn create_question_rejects_visual_spec_without_side_effects() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let q_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM questions")
         .fetch_one(&store.db)
@@ -1147,6 +1192,7 @@ async fn test_visual_publication_serialization_and_rejection() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let (st, question) = call(
         &app,
@@ -1182,7 +1228,7 @@ async fn test_visual_publication_serialization_and_rejection() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1212,7 +1258,7 @@ async fn test_visual_publication_serialization_and_rejection() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1270,6 +1316,7 @@ async fn test_visual_durable_identical_replay_without_active_job() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let (st, question) = call(
         &app,
@@ -1304,7 +1351,7 @@ async fn test_visual_durable_identical_replay_without_active_job() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1378,6 +1425,7 @@ async fn test_visual_fsm_compensation_outside_sql_transaction() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let (st, question) = call(
         &app,
@@ -1412,7 +1460,7 @@ async fn test_visual_fsm_compensation_outside_sql_transaction() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1584,6 +1632,7 @@ async fn remote_couch_retry_preserves_reserved_document_until_expiry() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let study_id = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &study_id).await;
     let (status, question) = call(
         &app,
         "POST",
@@ -1611,7 +1660,7 @@ async fn remote_couch_retry_preserves_reserved_document_until_expiry() {
         None,
         Some(json!({
             "template_id":"chart_template","template_version":1,"mapping":{},
-            "config":{},"rows":[],"width":800,"height":480,"scale":2,
+            "config":{},"source":{"project":"p","report":"r","dataset":"d"},"width":800,"height":480,"scale":2,
             "ttl_seconds":600
         })),
     )
@@ -1716,7 +1765,7 @@ async fn remote_couch_retry_preserves_reserved_document_until_expiry() {
         None,
         Some(json!({
             "template_id":"chart_template","template_version":1,"mapping":{},
-            "config":{},"rows":[],"width":800,"height":480,"scale":2,
+            "config":{},"source":{"project":"p","report":"r","dataset":"d"},"width":800,"height":480,"scale":2,
             "ttl_seconds":600
         })),
     )
@@ -1840,6 +1889,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_a = study_a["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_a).await;
 
     let (st, q_a1) = call(
         &app,
@@ -1890,7 +1940,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1954,6 +2004,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_a2 = study_a2["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_a2).await;
 
     // Negative Regression 2: Wrong owned study (calling Study A2 with Question A1 and A1 receipt)
     let (st, _) = call(
@@ -1986,6 +2037,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_b = study_b["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_b).await;
 
     let (st, q_b) = call(
         &app,
@@ -2047,7 +2099,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -2101,6 +2153,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_c = study_c["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_c).await;
 
     let (st, q_c) = call(
         &app,
@@ -2133,7 +2186,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
