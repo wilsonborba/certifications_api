@@ -39,7 +39,7 @@ use std::sync::{
 use tokio::sync::{Barrier, Notify};
 use tower::ServiceExt;
 
-const POSTGRES_MIGRATIONS: [&str; 17] = [
+const POSTGRES_MIGRATIONS: [&str; 22] = [
     include_str!("../migrations/001_v2_schema.sql"),
     include_str!("../migrations/002_v2_studies_sources.sql"),
     include_str!("../migrations/003_v2_generation_events.sql"),
@@ -57,6 +57,11 @@ const POSTGRES_MIGRATIONS: [&str; 17] = [
     include_str!("../migrations/015_v2_one_active_generation_per_owner.sql"),
     include_str!("../migrations/016_v2_question_visual_jobs.sql"),
     include_str!("../migrations/017_v2_canonical_question_visuals.sql"),
+    include_str!("../migrations/018_v2_app_releases.sql"),
+    include_str!("../migrations/019_v2_builtin_document_contracts.sql"),
+    include_str!("../migrations/020_v2_visual_report_provenance.sql"),
+    include_str!("../migrations/021_v2_generation_launch_intent.sql"),
+    include_str!("../migrations/022_v2_manual_study_lifecycle.sql"),
 ];
 
 struct CortexGate {
@@ -414,6 +419,12 @@ fn test_settings() -> Settings {
 }
 
 async fn publish_question_schema(store: &Store) {
+    if schemas::get_published(&store.db, QUESTION_SCHEMA_NAME, QUESTION_SCHEMA_VERSION)
+        .await
+        .is_ok()
+    {
+        return;
+    }
     let draft = DraftSchema {
         schema_name: QUESTION_SCHEMA_NAME.into(),
         version: QUESTION_SCHEMA_VERSION,
@@ -675,6 +686,12 @@ async fn report_snapshot_survives_stop_resume_and_runs_without_fsm_reads() {
     .await;
     assert_eq!(stop_status, StatusCode::OK);
     assert_eq!(stopped["status"], "cancelled");
+    let (_, page) = call(&app, "GET", "/studies", Some("u1"), None).await;
+    assert_eq!(page["items"][0]["latest_generation"]["id"], jid1);
+    assert_eq!(page["items"][0]["latest_generation"]["queue_position"], 0);
+    let (_, foreign) = call(&app, "GET", "/studies", Some("another-owner"), None).await;
+    assert_eq!(foreign["items"], json!([]));
+
     let (resume_status, resumed) = call(
         &app,
         "POST",
@@ -849,7 +866,7 @@ async fn refresh_is_idempotent_second_active_job_blocked_and_stop_resume_requeue
         "POST",
         &format!("/studies/{sid}/generations"),
         Some("u1"),
-        Some(json!({"language": "en", "count": 1, "idempotency_key": "req-1"})),
+        Some(json!({"language": "en", "count": 1, "idempotency_key": "req-1", "launch_intent":"assessment"})),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
@@ -862,11 +879,26 @@ async fn refresh_is_idempotent_second_active_job_blocked_and_stop_resume_requeue
         "POST",
         &format!("/studies/{sid}/generations"),
         Some("u1"),
-        Some(json!({"language": "en", "count": 1, "idempotency_key": "req-1"})),
+        Some(json!({"language": "en", "count": 1, "idempotency_key": "req-1", "launch_intent":"assessment"})),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(job_dup["id"], jid1);
+    assert_eq!(job_dup["launch_intent"], "assessment");
+    let (_, detail) = call(&app, "GET", &format!("/studies/{sid}"), Some("u1"), None).await;
+    assert_eq!(detail["study"]["latest_generation"]["id"], jid1);
+    let (status, _) = call(&app, "POST", &format!("/studies/{sid}/generations"), Some("u1"), Some(json!({"language":"en","count":1,"idempotency_key":"req-1","launch_intent":"authoring"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, legacy_replay) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/generations"),
+        Some("u1"),
+        Some(json!({"language":"en","count":1,"idempotency_key":"req-1"})),
+    )
+    .await;
+    assert_eq!(legacy_replay["id"], jid1);
+    assert_eq!(legacy_replay["launch_intent"], "assessment");
 
     // Starting a different job while one is queued/running returns 409.
     let (st, _) = call(
@@ -914,6 +946,7 @@ async fn refresh_is_idempotent_second_active_job_blocked_and_stop_resume_requeue
     let jid2 = resumed["id"].as_str().unwrap().to_string();
     assert_ne!(jid2, jid1);
     assert_eq!(resumed["status"], "queued");
+    assert_eq!(resumed["launch_intent"], "assessment");
 
     // Process the resumed job and verify SSE events + private quiz saved.
     let caller = CallerIdentity {
@@ -2039,10 +2072,21 @@ async fn postgres_queue_worker_recovery_is_serialized_and_safe() {
 
     let mut settings = test_settings();
     settings.database_url = url;
-    let mut store_a = Store::connect(&settings).await.unwrap();
+    settings.annotations_url = "http://127.0.0.1:1".into();
+    settings.fsm_url = "http://127.0.0.1:1".into();
+    settings.fsm_key = "isolated-fixture-only".into();
+    // Runtime never migrates. Provision this disposable fixture before connecting.
+    sqlx::any::install_default_drivers();
+    let provision = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&settings.database_url)
+        .await
+        .unwrap();
     for migration in POSTGRES_MIGRATIONS {
-        sqlx::raw_sql(migration).execute(&store_a.db).await.unwrap();
+        sqlx::raw_sql(migration).execute(&provision).await.unwrap();
     }
+    provision.close().await;
+    let mut store_a = Store::connect(&settings).await.unwrap();
     publish_question_schema(&store_a).await;
     let memory_docs = certifications_api::dal::documents::Documents::Memory(
         certifications_api::dal::documents::Documents::memory(),

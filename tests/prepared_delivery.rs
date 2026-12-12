@@ -274,6 +274,7 @@ async fn workflow(postgres: Option<String>) {
             &caller,
             &study.study.id,
             StartGenerationInput {
+                launch_intent: None,
                 language: "en".into(),
                 count: 1,
                 idempotency_key: uuid::Uuid::new_v4().to_string(),
