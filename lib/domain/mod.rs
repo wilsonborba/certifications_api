@@ -15,6 +15,7 @@ pub mod provenance;
 pub mod question_projection;
 pub mod quotas;
 pub mod security;
+pub mod semantic_search;
 pub mod studies;
 
 use crate::{

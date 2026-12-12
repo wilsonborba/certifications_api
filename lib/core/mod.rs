@@ -91,6 +91,12 @@ fn env(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Optional private provider connection. Retrieval behavior and model identity
+/// are fixed in code; an unset endpoint keeps the lexical search available.
+pub fn public_search_embedding_url() -> String {
+    env("PUBLIC_SEARCH_EMBEDDING_URL", "")
+}
+
 fn default_clamav_data_dir() -> String {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
         && !xdg.trim().is_empty()
