@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Snapshot answer knowledge under transaction locks for new attempts, preserving normal completed results review and previously issued certificates. Existing certificate public-visibility rules are unchanged.
 - Apply numbered migration `024_v2_quiz_lifecycle_answer_knowledge.sql` explicitly before service activation. Preserve historical versions, attempts and certificates; do not drop the exposure ledger on rollback.
 
+### Public question search
+
+- Add pinned semantic retrieval for paraphrased public Active questions while preserving literal prompt, title and tag search during inference outages.
+- Index only public display text with serial bounded inference, immutable model validation and privacy checks at dispatch, completion and serving. Withdrawn, private and Draft questions remain excluded even with stale vectors.
+- Apply migration `025_v2_public_question_embeddings.sql` after the database administrator enables `vector`. Populate existing public content with the bounded, resumable search projection rebuild; no generation replay is involved.
+
 ## [2.1.3] - 2026-12-12
 
 ### Security
