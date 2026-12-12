@@ -34,7 +34,7 @@ const TABLES: [&str; 22] = [
     "owner_activity",
 ];
 
-const EXTRA_TABLES: [&str; 7] = [
+const EXTRA_TABLES: [&str; 8] = [
     "attempt_statistics",
     "estimation_statistics",
     "certificate_holders",
@@ -42,6 +42,7 @@ const EXTRA_TABLES: [&str; 7] = [
     "cleanup_tasks",
     "public_question_search",
     "question_version_visual_refs",
+    "question_visual_report_sources",
 ];
 
 #[tokio::test]
