@@ -110,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(delivery)* Verify terminal release bytes before emission (#52) ([`2ed73cf`](https://github.com/wilsonborba/certifications_api/commit/2ed73cf5c229501eeb80f76d39783721e2853e82))
 - *(release)* Provision shipped document contracts and identify v2 candidate (#46) ([`09f96db`](https://github.com/wilsonborba/certifications_api/commit/09f96db23adc0948d16e3d1c2f4f1bec7be60145))
 - *(release)* Run prepared service as the unprivileged project owner (#46) ([`13ceac0`](https://github.com/wilsonborba/certifications_api/commit/13ceac07216d798014cf57af401f01a5e5e8960d))
+- *(generation)* Use bounded long deadlines for Cortex chats (#55) ([`eb9aae2`](https://github.com/wilsonborba/certifications_api/commit/eb9aae2603635077fa5dadeb7a2e4bfe71750ac1))
 
 ### 💼 Other Changes
 
@@ -176,6 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(changelog)* Record native download delivery ([`668abc0`](https://github.com/wilsonborba/certifications_api/commit/668abc0c4f3b08cd5f3ad8054b35c4fa58e3fff0))
 - *(changelog)* Record release stream integrity check ([`58599f2`](https://github.com/wilsonborba/certifications_api/commit/58599f26b334b3a72dbfddf63a93f5a50c2b06c3))
 - *(changelog)* Record consolidated v2 readiness candidate ([`fa2b799`](https://github.com/wilsonborba/certifications_api/commit/fa2b799d2c59a366a9db53f932fa96593c1e92bc))
+- *(changelog)* Record unprivileged release service identity ([`1accd30`](https://github.com/wilsonborba/certifications_api/commit/1accd30a706498c0c1263c78380ce9faf454a896))
 
 ### 🎨 Styling
 
