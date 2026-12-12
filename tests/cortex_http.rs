@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 #[derive(Clone, Default)]
 struct Seen(Arc<Mutex<Vec<RequestRecord>>>);
 type RequestRecord = (String, Vec<u8>);
+type ResponseFixtureState = (String, Arc<Mutex<Vec<String>>>);
 
 async fn upload(State(seen): State<Seen>, request: Request<Body>) -> (StatusCode, Json<Value>) {
     assert_eq!(request.headers()["x-uuid"], "owner-1");
@@ -141,7 +142,7 @@ async fn language_correction_pins_the_existing_t0_model() {
         .await
         .unwrap();
 
-    assert_eq!(corrected.len(), 1);
+    assert_eq!(corrected.questions.len(), 1);
     let seen = seen.0.lock().unwrap();
     assert_eq!(seen.len(), 1);
     let chat: Value = serde_json::from_slice(&seen[0].1).unwrap();
@@ -204,4 +205,53 @@ async fn uploads_original_media_and_selection_fields_to_the_cortex_files_bridge(
             .any(|w| w == selection_spec)
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn unusable_arrays_keep_received_status_and_ids_for_both_pinned_model_paths() {
+    let valid = json!([{
+        "prompt":"Q?", "alternatives":[{"id":"a","text":"A"}],
+        "correct_id":"a", "explanation":"Reason", "source_id":"source-1", "citation_ref":"p.1"
+    }])
+    .to_string();
+    for text in [
+        "private synthetic prose".to_string(),
+        "{}".to_string(),
+        "[]".to_string(),
+        format!("```json\n{valid}\n```"),
+    ] {
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let state = (text, captured.clone());
+        let server = Router::new().route("/chats", post(|State((text, captured)): State<ResponseFixtureState>, Json(body): Json<Value>| async move {
+            captured.lock().unwrap().push(body["model_id"].as_str().unwrap_or("bonsai25-default").to_string());
+            Json(json!({"data":{"session_id":"received-session","output_id":"received-output","status":"done","text":text}}))
+        })).with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let client = HttpCortex::client(&format!("http://{address}"), reqwest::Client::new());
+        let request = GenerationRequest {
+            owner_id: "owner-1".into(),
+            language: "en".into(),
+            count: 1,
+            source_ids: vec![],
+            sources: vec![],
+            existing_prompts: vec![],
+        };
+        let generated = client.generate_questions(&request).await.unwrap();
+        let corrected = client.correct_language("owner-1", "th", &[]).await.unwrap();
+        for result in [generated, corrected] {
+            assert_eq!(result.session_id, "received-session");
+            assert_eq!(result.output_id, "received-output");
+            assert_eq!(result.status, "done");
+            assert_eq!(
+                result.output_error,
+                Some(certifications_api::dal::cortex::GenerationOutputError::InvalidQuestionArray)
+            );
+            assert!(result.questions.is_empty());
+        }
+        assert_eq!(*captured.lock().unwrap(), vec!["cortex-t0", "cortex-t0"]);
+        server.abort();
+        let _ = server.await;
+    }
 }
