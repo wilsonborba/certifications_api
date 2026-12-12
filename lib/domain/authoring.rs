@@ -62,6 +62,41 @@ pub struct AuthorQuestion {
     pub visuals: Vec<QuestionVisual>,
 }
 
+/// Owner-authorized composition metadata. Answers are fetched only for an
+/// explicitly selected edit; canonical data remains in its immutable document.
+#[derive(Clone, Debug, Serialize)]
+pub struct AuthorQuestionPreview {
+    pub id: String,
+    pub version_id: String,
+    pub version_num: i64,
+    pub language: String,
+    pub origin: String,
+    pub source_scope: String,
+    pub origin_quiz_id: Option<String>,
+    pub origin_quiz_version_id: Option<String>,
+    pub prompt: String,
+    pub alternatives: Value,
+    pub visuals: Vec<QuestionVisual>,
+}
+
+impl From<AuthorQuestion> for AuthorQuestionPreview {
+    fn from(question: AuthorQuestion) -> Self {
+        Self {
+            id: question.id,
+            version_id: question.version_id,
+            version_num: question.version_num,
+            language: question.language,
+            origin: question.origin,
+            source_scope: question.source_scope,
+            origin_quiz_id: question.origin_quiz_id,
+            origin_quiz_version_id: question.origin_quiz_version_id,
+            prompt: question.prompt,
+            alternatives: crate::domain::question_projection::alternatives(&question.alternatives),
+            visuals: question.visuals,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReuseQuestionsInput {
@@ -92,6 +127,7 @@ pub struct CreateQuestionInput {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct UpdateQuestionInput {
+    pub expected_version_id: Option<String>,
     pub language: Option<String>,
     pub prompt: Option<String>,
     pub alternatives: Option<Vec<QuestionAlternative>>,
@@ -397,7 +433,7 @@ async fn load_question_detail(
         origin_quiz_id: None,
         origin_quiz_version_id: None,
         prompt: doc["prompt"].as_str().unwrap_or("").to_string(),
-        alternatives: doc["alternatives"].clone(),
+        alternatives: crate::domain::question_projection::alternatives(&doc["alternatives"]),
         correct_id: doc["correct_id"].as_str().unwrap_or("").to_string(),
         explanation: doc["explanation"].as_str().unwrap_or("").to_string(),
         citation_ref: doc["citation_ref"].as_str().unwrap_or("").to_string(),
@@ -582,6 +618,22 @@ async fn write_new_quiz_version_in_tx(
     Ok(qver_id)
 }
 
+async fn load_membership_question(
+    store: &Store,
+    item: &QuizQuestionMembership,
+) -> Result<AuthorQuestion> {
+    let mut question =
+        load_question_detail(store, &item.question_id, &item.question_version_id).await?;
+    question.source_scope = item.source_scope.clone();
+    question.origin_quiz_id = item.origin_quiz_id.clone();
+    question.origin_quiz_version_id = item.origin_quiz_version_id.clone();
+    if item.source_scope == REUSED_PUBLIC_VERSION {
+        question.citation_ref.clear();
+        question.visuals.clear();
+    }
+    Ok(question)
+}
+
 pub async fn list_study_questions(
     store: &Store,
     caller: &CallerIdentity,
@@ -594,20 +646,25 @@ pub async fn list_study_questions(
     let (_vid, items) = current_quiz_version_questions(store, &qid).await?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let mut question =
-            load_question_detail(store, &item.question_id, &item.question_version_id).await?;
-        question.source_scope = item.source_scope.clone();
-        question.origin_quiz_id = item.origin_quiz_id.clone();
-        question.origin_quiz_version_id = item.origin_quiz_version_id.clone();
-        if item.source_scope == REUSED_PUBLIC_VERSION {
-            // Source citations and visual storage references remain attached to the
-            // canonical version but are not shared through the target study API.
-            question.citation_ref.clear();
-            question.visuals.clear();
-        }
-        out.push(question);
+        out.push(load_membership_question(store, &item).await?);
     }
     Ok(out)
+}
+
+pub async fn get_study_question_for_edit(
+    store: &Store,
+    caller: &CallerIdentity,
+    study_id: &str,
+    question_id: &str,
+) -> Result<AuthorQuestion> {
+    let (_, quiz_id) = load_owned_study_quiz(store, caller, study_id).await?;
+    let quiz_id = quiz_id.ok_or_else(Error::missing)?;
+    let (_, items) = current_quiz_version_questions(store, &quiz_id).await?;
+    let item = items
+        .into_iter()
+        .find(|item| item.question_id == question_id)
+        .ok_or_else(Error::missing)?;
+    load_membership_question(store, &item).await
 }
 
 pub async fn reuse_public_question_versions(
@@ -972,6 +1029,15 @@ pub async fn update_question(
         ));
     }
     let current_qv_id = current_membership.question_version_id.clone();
+    if input
+        .expected_version_id
+        .as_deref()
+        .is_some_and(|expected| expected != current_qv_id.as_str())
+    {
+        return Err(Error::conflict(
+            "question_version_changed: Question changed since the selected preview",
+        ));
+    }
     let current_version = sqlx::query(
         "SELECT qv.language, qv.couch_doc_id, qv.schema_name, qv.schema_version FROM question_versions qv WHERE qv.id = $1 AND qv.question_id = $2",
     )

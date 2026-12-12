@@ -322,7 +322,7 @@ async fn load_taking_questions(
             language: r.get("language"),
             origin: r.get("origin"),
             prompt: doc["prompt"].as_str().unwrap_or("").to_string(),
-            alternatives: doc["alternatives"].clone(),
+            alternatives: crate::domain::question_projection::alternatives(&doc["alternatives"]),
             selected_option_id: r.try_get("selected_option_id").ok(),
             visuals,
         });
@@ -1038,7 +1038,7 @@ pub async fn get_results(
             language: r.get("language"),
             origin,
             prompt: doc["prompt"].as_str().unwrap_or("").to_string(),
-            alternatives: doc["alternatives"].clone(),
+            alternatives: crate::domain::question_projection::alternatives(&doc["alternatives"]),
             selected_option_id: selected,
             correct_id,
             is_correct,
