@@ -491,6 +491,70 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     )
     .await;
 
+    // Read-only lookup distinguishes absent, inaccessible, missing and auth.
+    // Repeated reads must not create identity/certificate rows or upload assets.
+    let before_reads = fsm.put_count();
+    for _ in 0..2 {
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/attempts/{l_att_id}/certificate"),
+            Some("learner-1"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "certificate_not_found");
+    }
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("/attempts/{l_att_id}/certificate"),
+            Some("author-1"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/attempts/unknown/certificate",
+            Some("learner-1"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("/attempts/{l_att_id}/certificate"),
+            None,
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(fsm.put_count(), before_reads);
+    for table in ["certificate_holders", "certificates"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&store.db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
     // Must confirm holder identity before issuing.
     let (st, _) = call(
         &app,
@@ -569,15 +633,46 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
         .await
         .unwrap();
     // Idempotent issuance returns the exact same certificate.
-    let (st, cert1) = call(
+    let certificate_path = format!("/attempts/{l_att_id}/certificate");
+    let ((st, cert1), (parallel_status, parallel_cert)) = tokio::join!(
+        call(
+            &app,
+            "POST",
+            &certificate_path,
+            Some("learner-1"),
+            None,
+            None
+        ),
+        call(
+            &app,
+            "POST",
+            &certificate_path,
+            Some("learner-1"),
+            None,
+            None
+        )
+    );
+    assert_eq!(parallel_status, StatusCode::OK);
+    assert_eq!(parallel_cert["id"], cert1["id"]);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM certificates WHERE attempt_id=$1")
+        .bind(&l_att_id)
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let puts_before_lookup = fsm.put_count();
+    let (lookup_status, existing) = call(
         &app,
-        "POST",
-        &format!("/attempts/{l_att_id}/certificate"),
+        "GET",
+        &certificate_path,
         Some("learner-1"),
         None,
         None,
     )
     .await;
+    assert_eq!(lookup_status, StatusCode::OK);
+    assert_eq!(existing, cert1);
+    assert_eq!(fsm.put_count(), puts_before_lookup);
     assert_eq!(st, StatusCode::OK);
     let (st, cert2) = call(
         &app,
@@ -786,6 +881,41 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ver_after["status"], "revoked");
     assert_eq!(ver_after["revocation_reason"], "Issued in error");
+    let (status, revoked) = call(
+        &app,
+        "GET",
+        &format!("/attempts/{l_att_id}/certificate"),
+        Some("learner-1"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["id"], cert1["id"]);
+    assert_eq!(revoked["status"], "revoked");
+    assert_eq!(revoked["revocation_reason"], "Issued in error");
+    // Storage failure is unavailable, never a misleading no-certificate result.
+    sqlx::query("ALTER TABLE certificates RENAME TO certificates_unavailable")
+        .execute(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("/attempts/{l_att_id}/certificate"),
+            Some("learner-1"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("ALTER TABLE certificates_unavailable RENAME TO certificates")
+        .execute(&store.db)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
