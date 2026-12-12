@@ -64,6 +64,7 @@ async fn seed_and_exercise(store: &Store) {
     .execute(&store.db)
     .await
     .unwrap();
+    sqlx::query("UPDATE quizzes SET lifecycle_status='active',finalized_version_id=active_version_id WHERE visibility='public'").execute(&store.db).await.unwrap();
     store
         .docs
         .put_immutable(
@@ -142,10 +143,14 @@ async fn seed_and_exercise(store: &Store) {
     assert_eq!(questions.items[0].question_version_id, "compat-qv");
     assert_eq!(questions.items[0].source_quiz_tags, ["Science"]);
 
+    sqlx::raw_sql("INSERT INTO studies(id,owner_id,title,description,source_origin,status,quiz_id,created_at,updated_at) VALUES('aaa-draft-study','compat-owner','Draft','','direct','active','aaa-draft-quiz',1,1);
+      INSERT INTO quizzes(id,owner_id,study_id,visibility,active_version_id,created_at,updated_at) VALUES('aaa-draft-quiz','compat-owner','aaa-draft-study','private','aaa-draft-version',1,1);
+      INSERT INTO quiz_versions(id,quiz_id,version_num,title,created_at) VALUES('aaa-draft-version','aaa-draft-quiz',1,'Draft',1);
+      INSERT INTO quiz_version_questions(quiz_version_id,position,question_version_id) VALUES('aaa-draft-version',0,'compat-qv');").execute(&store.db).await.unwrap();
     let reused = authoring::reuse_public_question_versions(
         store,
         &caller,
-        "compat-study",
+        "aaa-draft-study",
         &["compat-qv".into()],
     )
     .await
