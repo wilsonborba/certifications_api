@@ -1621,7 +1621,7 @@ async fn process_job_with_worker_connection(
     .await?;
 
     let counts_row = sqlx::query(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(s.size_bytes), 0) AS bytes
+        "SELECT COUNT(*) AS cnt, CAST(COALESCE(SUM(s.size_bytes), 0) AS BIGINT) AS bytes
          FROM sources s
          JOIN generation_job_sources gjs ON gjs.source_id = s.id
          WHERE gjs.job_id = $1",

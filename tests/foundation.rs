@@ -26,6 +26,8 @@ fn fixture_settings() -> Settings {
         couch_password: String::new(),
         fsm_url: String::new(),
         fsm_key: String::new(),
+        fsm_app_name: "certifications".into(),
+        annotations_url: String::new(),
         cortex_url: String::new(),
         reports_url: String::new(),
         gateway_url: String::new(),
@@ -61,7 +63,7 @@ async fn service_starts_on_test_port_and_answers_health_ready_and_log_stream() {
     assert_eq!(health.status(), 200);
     assert_eq!(
         health.json::<serde_json::Value>().await.unwrap(),
-        serde_json::json!({"status": "ok"})
+        serde_json::json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})
     );
 
     let ready = client

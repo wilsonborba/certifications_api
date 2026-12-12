@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod app_downloads;
 pub mod attempts;
 pub mod auth;
 pub mod authoring;
@@ -16,9 +17,12 @@ pub fn router(app: App) -> Router {
         .route("/logs/stream", get(logs::stream))
         .route(
             "/health",
-            get(|| async { Json(serde_json::json!({ "status": "ok" })) }),
+            get(|| async {
+                Json(serde_json::json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
+            }),
         )
         .route("/ready", get(ready))
+        .merge(app_downloads::routes())
         .merge(studies::routes())
         .merge(generations::routes())
         .merge(authoring::routes())
