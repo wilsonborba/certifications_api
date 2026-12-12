@@ -114,8 +114,8 @@ pub struct ReportVisualContext {
 }
 
 /// Canonical rows from one bounded Reports dataset response. Dataset metadata is
-/// intentionally excluded from `bytes`; only the published row values are source
-/// material for generation.
+/// kept separately in a fingerprinted visual context; `bytes` remains the
+/// original canonical row values so historical snapshots retain their hashes.
 #[derive(Clone, Debug)]
 pub struct ReportDatasetMaterial {
     pub bytes: Vec<u8>,

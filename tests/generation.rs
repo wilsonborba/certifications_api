@@ -54,6 +54,8 @@ struct ReportFetchGate {
 }
 
 struct MockReportSource {
+    visual_context: Mutex<Option<certifications_api::dal::reports::ReportVisualContext>>,
+    restricted: AtomicBool,
     accessible: AtomicBool,
     bytes: Mutex<Vec<u8>>,
     fetch_gate: Mutex<Option<Arc<ReportFetchGate>>>,
@@ -79,7 +81,7 @@ impl ReportsClient for MockReportSource {
                     project: project.into(),
                     report: report.into(),
                     title: "Report".into(),
-                    is_restricted: false,
+                    is_restricted: self.restricted.load(Ordering::SeqCst),
                 })
             } else {
                 Err(certifications_api::core::Error::forbidden(
@@ -115,11 +117,13 @@ impl ReportsClient for MockReportSource {
                 && report == "rep"
                 && dataset == "data"
             {
-                Ok(ReportDatasetMaterial {
-                    visual_context: None,
-                    bytes: self.bytes.lock().unwrap().clone(),
-                    is_restricted: false,
-                    row_count: 1,
+                let bytes = self.bytes.lock().unwrap().clone();
+                let row_count = serde_json::from_slice::<Vec<Value>>(&bytes).unwrap().len() as i64;
+                let mut material = ReportDatasetMaterial {
+                    visual_context: self.visual_context.lock().unwrap().clone(),
+                    bytes,
+                    is_restricted: self.restricted.load(Ordering::SeqCst),
+                    row_count,
                     lineage_sha256: "a".repeat(64),
                     lineage: ReportLineage {
                         calculation_id: "calc1".into(),
@@ -139,7 +143,12 @@ impl ReportsClient for MockReportSource {
                         filters: json!({}),
                         calculated_at: "2026-11-24T00:00:00Z".into(),
                     },
-                })
+                };
+                if let Some(context) = &material.visual_context {
+                    material.lineage_sha256 =
+                        ReportDatasetMaterial::context_digest(&material.lineage, context)?;
+                }
+                Ok(material)
             } else {
                 Err(certifications_api::core::Error::forbidden(
                     "report_access_denied: Caller lacks read permission for this dataset",
@@ -567,6 +576,8 @@ async fn queued_report_generation() -> (
     let mut store = Store::fixture().await;
     let cortex = MockCortex::new();
     let reports = Arc::new(MockReportSource {
+        visual_context: Mutex::new(None),
+        restricted: AtomicBool::new(false),
         accessible: AtomicBool::new(true),
         bytes: Mutex::new(br#"[{"value":7}]"#.to_vec()),
         fetch_gate: Mutex::new(None),
@@ -1913,6 +1924,8 @@ async fn postgres_concurrent_starts_enforce_owner_singleton_and_idempotency() {
     store.db = db;
     store.cortex = MockCortex::new();
     store.reports = Arc::new(MockReportSource {
+        visual_context: Mutex::new(None),
+        restricted: AtomicBool::new(false),
         accessible: AtomicBool::new(true),
         bytes: Mutex::new(br#"[{"value":7}]"#.to_vec()),
         fetch_gate: Mutex::new(None),
@@ -2085,6 +2098,8 @@ async fn postgres_queue_worker_recovery_is_serialized_and_safe() {
         resumed: Notify::new(),
     });
     let reports = Arc::new(MockReportSource {
+        visual_context: Mutex::new(None),
+        restricted: AtomicBool::new(false),
         accessible: AtomicBool::new(true),
         bytes: Mutex::new(br#"[{"value":7}]"#.to_vec()),
         fetch_gate: Mutex::new(None),
@@ -2561,6 +2576,7 @@ async fn real_envelopes_preserve_terminal_correlation_without_replaying_unusable
 }
 
 struct VisualCortex {
+    report_change: Option<(Arc<MockReportSource>, bool)>,
     calls: AtomicUsize,
     invent_reference: bool,
 }
@@ -2625,6 +2641,20 @@ impl CortexClient for VisualCortex {
                 )
             };
             let questions=(0..req.count).map(|index|GeneratedQuestion{prompt:if candidate.is_some(){format!("Which category has the largest revenue in this source snapshot? Item {}",index+1)}else{format!("How many sides has a triangle? Item {}",index+1)},alternatives:options.clone(),correct_id:correct.clone(),explanation:"The original selected source supplies the values.".into(),source_id:source.clone(),citation_ref:"selected source rows".into(),visual_refs:if self.invent_reference{vec!["cert-visual-v1:invented".into()]}else{reference.clone().into_iter().collect()}}).collect();
+            if let Some((report, revoke)) = &self.report_change {
+                if *revoke {
+                    report.accessible.store(false, Ordering::SeqCst);
+                } else {
+                    report
+                        .visual_context
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .fields[1]
+                        .unit = Some("EUR".into());
+                }
+            }
             Ok(GenerationResult {
                 output_error: None,
                 questions,
@@ -2658,10 +2688,18 @@ struct QueuedVisual {
     job: String,
 }
 async fn queued_visual(invent: bool, count: i64, plain: bool) -> QueuedVisual {
-    let mut store = Store::fixture().await;
+    queued_visual_in_store(Store::fixture().await, invent, count, plain).await
+}
+async fn queued_visual_in_store(
+    mut store: Store,
+    invent: bool,
+    count: i64,
+    plain: bool,
+) -> QueuedVisual {
     let cortex = Arc::new(VisualCortex {
         calls: AtomicUsize::new(0),
         invent_reference: invent,
+        report_change: None,
     });
     let fsm = MemoryFsm::opaque();
     store.cortex = cortex.clone();
@@ -2708,7 +2746,9 @@ fn visual_caller() -> CallerIdentity {
 
 #[tokio::test]
 async fn generated_quiz_commits_grounded_png_with_question_and_serves_pinned_attempt_archive() {
-    let fixture = queued_visual(false, 1, false).await;
+    assert_generated_quiz(queued_visual(false, 1, false).await).await;
+}
+async fn assert_generated_quiz(fixture: QueuedVisual) {
     let done = generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
         .await
         .unwrap();
@@ -2719,7 +2759,18 @@ async fn generated_quiz_commits_grounded_png_with_question_and_serves_pinned_att
         1,
         "visuals reuse the same existing Thalis turn"
     );
-    let asset=sqlx::query("SELECT id,question_id,result_question_version_id,result_quiz_version_id,fsm_ref,payload_sha256,generated_source_id,source_material_sha256,source_visual_ref,renderer_template,renderer_version FROM question_visuals").fetch_one(&fixture.store.db).await.unwrap();
+    let upload_count = fixture.fsm.put_count();
+    let reopened = generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+        .await
+        .unwrap();
+    assert_eq!(reopened.id, done.id);
+    assert_eq!(
+        fixture.fsm.put_count(),
+        upload_count,
+        "reopening a completed job creates no duplicate artifact"
+    );
+    assert_eq!(fixture.cortex.calls.load(Ordering::SeqCst), 1);
+    let asset=sqlx::query("SELECT id,question_id,result_question_version_id,result_quiz_version_id,fsm_ref,payload_sha256,generated_source_id,source_material_sha256,source_visual_ref,renderer_template,renderer_version FROM question_visuals WHERE generated_source_id IS NOT NULL").fetch_one(&fixture.store.db).await.unwrap();
     assert_eq!(
         asset.get::<String, _>("generated_source_id"),
         fixture.source
@@ -2971,4 +3022,291 @@ async fn unstructured_source_generates_text_only_without_extra_model_or_png_uplo
             .unwrap(),
         0
     );
+}
+
+/// Deliberately separate opt-in target: never accepts the normal application DSN.
+#[tokio::test]
+#[ignore = "requires a disposable loopback pgvector PostgreSQL 15/16 visual fixture"]
+async fn postgres_generated_visual_migration_retention_and_pinned_attempt_archive() {
+    let url = std::env::var("CERTIFICATIONS_VISUAL_TEST_DATABASE_URL")
+        .expect("explicit isolated fixture DSN required");
+    let options = url.parse::<sqlx::any::AnyConnectOptions>().unwrap();
+    let parsed = &options.database_url;
+    assert_eq!(parsed.scheme(), "postgresql");
+    assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+    assert_eq!(parsed.username(), "postgres");
+    assert!(parsed.password().is_none());
+    assert_eq!(parsed.path(), "/cert_visual38_test");
+    assert!(parsed.port().is_some_and(|port| port >= 30000));
+    sqlx::any::install_default_drivers();
+    let db = AnyPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .unwrap();
+    let version: String = sqlx::query_scalar("SHOW server_version")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(version.starts_with("15.") || version.starts_with("16."));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public'"
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap(),
+        0,
+        "refuse a previously populated database"
+    );
+    sqlx::raw_sql("CREATE EXTENSION vector")
+        .execute(&db)
+        .await
+        .unwrap();
+    for (name, migration) in postgres_migrations::all() {
+        if !name.starts_with("026_") {
+            sqlx::raw_sql(&migration).execute(&db).await.unwrap();
+        }
+    }
+    sqlx::raw_sql("INSERT INTO questions(id,owner_id,origin,created_at) VALUES('legacy-visual-question','legacy-owner','supplied_by_creator',1);
+      INSERT INTO question_versions(id,question_id,version_num,language,schema_name,schema_version,couch_doc_id,created_at) VALUES('legacy-visual-version','legacy-visual-question',1,'en','question-v2',2,'legacy-document',1);
+      INSERT INTO question_visuals(id,question_version_id,fsm_ref,mime_type,created_at,payload_sha256) VALUES('legacy-png','legacy-visual-version','legacy-reference','image/png',1,'unchanged-legacy-hash');
+      INSERT INTO question_version_visual_refs(question_version_id,visual_id) VALUES('legacy-visual-version','legacy-png');").execute(&db).await.unwrap();
+    let migration = include_str!("../migrations/026_v2_generated_visual_provenance.sql");
+    for _ in 0..2 {
+        sqlx::raw_sql(migration).execute(&db).await.unwrap();
+    }
+    let legacy: i64=sqlx::query_scalar("SELECT COUNT(*) FROM question_visuals WHERE id='legacy-png' AND fsm_ref='legacy-reference' AND payload_sha256='unchanged-legacy-hash' AND generated_source_id IS NULL AND source_material_sha256 IS NULL AND source_visual_ref IS NULL AND renderer_template IS NULL AND renderer_version IS NULL").fetch_one(&db).await.unwrap();
+    assert_eq!(
+        legacy, 1,
+        "no backfilled invented provenance or overwritten existing assets"
+    );
+    let mut store = Store::fixture().await;
+    store.db.close().await;
+    store.db = db;
+    assert_generated_quiz(queued_visual_in_store(store.clone(), false, 1, false).await).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_visuals")
+            .fetch_one(&store.db)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM question_version_visual_refs WHERE visual_id='legacy-png'"
+        )
+        .fetch_one(&store.db)
+        .await
+        .unwrap(),
+        1
+    );
+    sqlx::raw_sql("CREATE FUNCTION reject_visual38() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'isolated generated visual failure'; END $$; CREATE TRIGGER reject_visual38 BEFORE INSERT ON question_visuals FOR EACH ROW EXECUTE FUNCTION reject_visual38();").execute(&store.db).await.unwrap();
+    let failed = queued_visual_in_store(store.clone(), false, 2, false).await;
+    let before = failed.fsm.blob_count();
+    assert!(
+        generations::process_job(&failed.store, &visual_caller(), &failed.job)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        failed.fsm.blob_count(),
+        before,
+        "transaction rollback compensates only new staged PNGs"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_visuals")
+            .fetch_one(&store.db)
+            .await
+            .unwrap(),
+        2,
+        "legacy and previously committed visual survive rollback"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_versions")
+            .fetch_one(&store.db)
+            .await
+            .unwrap(),
+        2
+    );
+    sqlx::raw_sql(
+        "DROP TRIGGER reject_visual38 ON question_visuals; DROP FUNCTION reject_visual38();",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+    println!(
+        "PostgreSQL {version}: numbered026 applied twice; legacy visual+reference unchanged; generated PNG committed and pinned learner/results archive returned identical bytes; repeated completion creates no assets/model call; SQL rollback compensates new PNGs and preserves committed assets"
+    );
+    store.db.close().await;
+}
+
+#[tokio::test]
+async fn generated_visual_upload_failure_compensates_prior_png_and_retains_source() {
+    let fixture = queued_visual(false, 2, false).await;
+    let before = fixture.fsm.blob_count();
+    fixture
+        .fsm
+        .fail_put_at
+        .store(fixture.fsm.put_count() + 2, Ordering::SeqCst);
+    assert!(
+        generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture.fsm.blob_count(), before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_visuals")
+            .fetch_one(&fixture.store.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_versions")
+            .fetch_one(&fixture.store.db)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sources WHERE status='ready'")
+            .fetch_one(&fixture.store.db)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+async fn queued_grounded_report(change: Option<bool>) -> QueuedVisual {
+    use certifications_api::dal::reports::{ReportSourceField, ReportVisualContext};
+    let mut store = Store::fixture().await;
+    let reports=Arc::new(MockReportSource {
+        visual_context:Mutex::new(Some(ReportVisualContext {
+            fields: vec![ReportSourceField{name:"month".into(),label:"Month".into(),field_type:"string".into(),role:"dimension".into(),unit:None,decimals:None,missing_means:"no_data".into(),denominator_field:None,denominator_text:None},ReportSourceField{name:"revenue".into(),label:"Revenue".into(),field_type:"number".into(),role:"measure".into(),unit:Some("USD".into()),decimals:Some(0),missing_means:"no_data".into(),denominator_field:None,denominator_text:None}],
+            title:"Revenue".into(),description:"Selected months".into(),equation:Some("sum(amount)".into()),language:"en".into(),applied_filters:json!({}),visual:Some(json!({"visual":"bar","mapping":{"category":["month"],"value":["revenue"]}})),
+        })),
+        restricted:AtomicBool::new(true),accessible:AtomicBool::new(true),
+        bytes:Mutex::new(serde_json::to_vec(&json!([{"month":"January","revenue":100},{"month":"February","revenue":250},{"month":"March","revenue":150}])).unwrap()),fetch_gate:Mutex::new(None),
+    });
+    let cortex = Arc::new(VisualCortex {
+        calls: AtomicUsize::new(0),
+        invent_reference: false,
+        report_change: change.map(|change| (reports.clone(), change)),
+    });
+    let fsm = MemoryFsm::opaque();
+    store.cortex = cortex.clone();
+    store.reports = reports;
+    store.fsm = fsm.clone();
+    publish_question_schema(&store).await;
+    let app = presentation::router(App {
+        store: store.clone(),
+        settings: test_settings(),
+        quotas: QuotaCache::default(),
+        signatures: Default::default(),
+    });
+    let (status, study) = call(
+        &app,
+        "POST",
+        "/studies",
+        Some("u1"),
+        Some(json!({"title":"Isolated restricted grounded report"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let study = study["id"].as_str().unwrap().to_string();
+    let (status, source) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study}/sources"),
+        Some("u1"),
+        Some(json!({"kind":"report","filename":"Revenue","external_ref":"proj/rep/data"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{source}");
+    let source = source["id"].as_str().unwrap().to_string();
+    let (status, job) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study}/generations"),
+        Some("u1"),
+        Some(json!({"language":"en","count":1,"idempotency_key":"isolated-report-visual"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{job}");
+    let job = job["id"].as_str().unwrap().to_string();
+    QueuedVisual {
+        store,
+        app,
+        cortex,
+        fsm,
+        study,
+        source,
+        job,
+    }
+}
+#[tokio::test]
+async fn report_generated_visual_keeps_private_provenance_and_cannot_publish() {
+    let fixture = queued_grounded_report(None).await;
+    let done = generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM question_visual_report_sources WHERE source_external_ref='proj/rep/data'"
+        )
+        .fetch_one(&fixture.store.db)
+        .await
+        .unwrap(),
+        1
+    );
+    let version: String = sqlx::query_scalar("SELECT active_version_id FROM quizzes WHERE id=$1")
+        .bind(done.quiz_id.unwrap())
+        .fetch_one(&fixture.store.db)
+        .await
+        .unwrap();
+    let (status, body) = call(
+        &fixture.app,
+        "POST",
+        &format!("/studies/{}/publication", fixture.study),
+        Some("u1"),
+        Some(json!({"title":"Must remain private","tags":[],"expected_quiz_version_id":version})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "restricted_report_source");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT visibility FROM quizzes")
+            .fetch_one(&fixture.store.db)
+            .await
+            .unwrap(),
+        "private"
+    );
+}
+#[tokio::test]
+async fn report_revoke_or_material_meaning_change_during_cortex_prevents_png_persistence() {
+    for revoke in [true, false] {
+        let fixture = queued_grounded_report(Some(revoke)).await;
+        let error = generations::process_job(&fixture.store, &visual_caller(), &fixture.job)
+            .await
+            .unwrap_err();
+        assert!(error.1.starts_with("source_integrity_failed"), "{error:?}");
+        assert_eq!(fixture.cortex.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.fsm.put_count(), 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_visuals")
+                .fetch_one(&fixture.store.db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM question_versions")
+                .fetch_one(&fixture.store.db)
+                .await
+                .unwrap(),
+            0
+        );
+    }
 }

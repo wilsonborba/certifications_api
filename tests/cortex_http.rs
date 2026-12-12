@@ -61,7 +61,9 @@ async fn uploads_selected_bytes_then_uses_the_exact_temporary_sync_chat_contract
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = HttpCortex::client(&format!("http://{address}"), reqwest::Client::new());
     let request = GenerationRequest {
-        visual_candidates: Vec::new(),
+        visual_candidates: vec![
+            json!({"visual_ref":"cert-visual-v1:offered","source_id":"source-1","visual":"bar","rows":[{"month":"January","revenue":100}],"mapping":{"category":["month"],"value":["revenue"]}}),
+        ],
         owner_id: "owner-1".into(),
         language: "en".into(),
         count: 1,
@@ -113,6 +115,13 @@ async fn uploads_selected_bytes_then_uses_the_exact_temporary_sync_chat_contract
         })
     );
     assert!(chat["text"].as_str().unwrap().contains("p1:0-3"));
+    assert!(
+        chat["text"]
+            .as_str()
+            .unwrap()
+            .contains("cert-visual-v1:offered")
+    );
+    assert!(chat["text"].as_str().unwrap().contains("visual_refs"));
     server.abort();
 }
 
