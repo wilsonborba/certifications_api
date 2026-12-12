@@ -113,7 +113,14 @@ impl ReportsClient for MockReports {
         _project: &'a str,
         _report: &'a str,
     ) -> BoxFuture<'a, CoreResult<ReportPickerItem>> {
-        Box::pin(async { Err(CoreError::missing()) })
+        Box::pin(async {
+            Ok(ReportPickerItem {
+                project: "p".into(),
+                report: "r".into(),
+                title: "Fixture".into(),
+                is_restricted: false,
+            })
+        })
     }
     fn list_readable_datasets<'a>(
         &'a self,
@@ -130,7 +137,22 @@ impl ReportsClient for MockReports {
         _report: &'a str,
         _dataset: &'a str,
     ) -> BoxFuture<'a, CoreResult<ReportDatasetMaterial>> {
-        Box::pin(async { Err(CoreError::missing()) })
+        Box::pin(async {
+            Ok(ReportDatasetMaterial {
+                bytes: b"[]".to_vec(),
+                is_restricted: false,
+                row_count: 1,
+                lineage: certifications_api::dal::reports::ReportLineage {
+                    calculation_id: "fixture".into(),
+                    calculation_version: 1,
+                    inputs: vec![],
+                    source_watermark: Default::default(),
+                    filters: json!({}),
+                    calculated_at: "2026-12-12T00:00:00Z".into(),
+                },
+                lineage_sha256: "fixture".into(),
+            })
+        })
     }
     fn render_question_visual<'a>(
         &'a self,
@@ -149,20 +171,50 @@ impl ReportsClient for MockReports {
         &'a self,
         _user_id: &'a str,
         input: &'a CreateRenderJobInput,
-    ) -> BoxFuture<'a, CoreResult<RenderJobDescriptor>> {
+    ) -> BoxFuture<'a, CoreResult<certifications_api::dal::reports::CreateRenderJobOutcome>> {
         let desc = RenderJobDescriptor {
             job_id: format!("test-render-job-{}", certifications_api::dal::new_id()),
             template_id: input.template_id.clone(),
             template_version: input.template_version,
             mapping: input.mapping.clone(),
             config: input.config.clone(),
-            rows: input.rows.clone(),
+            rows: vec![json!({"label":"A","val":10})],
+            fields: vec![
+                json!({"name":"label","label":"Label","type":"string","role":"dimension","missing_means":"no_data"}),
+                json!({"name":"val","label":"Value","type":"float","role":"measure","missing_means":"no_data"}),
+            ],
             width: input.width,
             height: input.height,
             scale: input.scale,
             expires_at: certifications_api::core::now() + 600,
         };
-        Box::pin(async move { Ok(desc) })
+        Box::pin(async move {
+            Ok(certifications_api::dal::reports::CreateRenderJobOutcome::Created(desc))
+        })
+    }
+    fn get_render_job<'a>(
+        &'a self,
+        _user_id: &'a str,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, CoreResult<RenderJobDescriptor>> {
+        Box::pin(async move {
+            Ok(RenderJobDescriptor {
+                job_id: job_id.into(),
+                template_id: "chart_template".into(),
+                template_version: 1,
+                mapping: Default::default(),
+                config: json!({}),
+                rows: vec![json!({"label":"A","val":10})],
+                fields: vec![
+                    json!({"name":"label","label":"Label","type":"string","role":"dimension","missing_means":"no_data"}),
+                    json!({"name":"val","label":"Value","type":"float","role":"measure","missing_means":"no_data"}),
+                ],
+                width: 800,
+                height: 480,
+                scale: 2,
+                expires_at: certifications_api::core::now() + 600,
+            })
+        })
     }
     fn delete_render_job<'a>(
         &'a self,
@@ -193,7 +245,6 @@ fn test_settings() -> Settings {
         cortex_url: String::new(),
         reports_url: String::new(),
         gateway_url: String::new(),
-        reports_service_key: String::new(),
         certifications_service_key: String::new(),
         clamav: Default::default(),
     }
@@ -250,10 +301,15 @@ async fn publish_question_schema(store: &Store) {
 }
 
 async fn setup_app() -> (Router, Store, Arc<MemoryFsm>) {
+    setup_app_with_reports(Arc::new(MockReports)).await
+}
+async fn setup_app_with_reports(
+    reports: Arc<dyn ReportsClient>,
+) -> (Router, Store, Arc<MemoryFsm>) {
     let mut store = Store::fixture().await;
     let fsm = MemoryFsm::opaque();
     store.fsm = fsm.clone();
-    store.reports = Arc::new(MockReports);
+    store.reports = reports;
     publish_question_schema(&store).await;
 
     let app = presentation::router(App {
@@ -263,6 +319,11 @@ async fn setup_app() -> (Router, Store, Arc<MemoryFsm>) {
         signatures: Default::default(),
     });
     (app, store, fsm)
+}
+
+async fn attach_render_source(store: &Store, study_id: &str) {
+    sqlx::query("INSERT INTO sources(id,owner_id,study_id,filename,mime_type,size_bytes,source_kind,status,selection_kind,selection_spec,is_restricted,external_ref,created_at,updated_at) SELECT $1,owner_id,id,'Dataset','text/plain',0,'report','ready','all','',0,'p/r/d',1,1 FROM studies WHERE id=$2")
+        .bind(certifications_api::dal::new_id()).bind(study_id).execute(&store.db).await.unwrap();
 }
 
 async fn call(
@@ -396,6 +457,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     // Ordinary caller cannot supply origin in payload.
     let (st, _) = call(
@@ -471,6 +533,37 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
+    // Reject caller rows and unrelated dataset locators before Reports.
+    let request = json!({"template_id":"chart_template","template_version":1,"mapping":{},"config":{},"source":{"project":"p","report":"r","dataset":"unrelated"}});
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{sid}/questions/{qid}/visual_jobs"),
+            "author-1",
+            None,
+            Some(request.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let mut arbitrary = request;
+    arbitrary["source"]["dataset"] = json!("d");
+    arbitrary["rows"] = json!([{"unauthorized":1}]);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{sid}/questions/{qid}/visual_jobs"),
+            "author-1",
+            None,
+            Some(arbitrary)
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     // Stage 1: Prepare visual render job through Reports descriptor API.
     let (st, prep) = call(
         &app,
@@ -483,7 +576,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
             "template_version": 1,
             "mapping": { "x": ["label"], "y": ["val"] },
             "config": {},
-            "rows": [{ "label": "A", "val": 10 }],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -931,7 +1024,7 @@ async fn manual_authoring_edit_delete_visual_and_origin_guards() {
 
 #[tokio::test]
 async fn csv_import_previews_and_never_silently_imports_invalid_rows() {
-    let (app, _store, _fsm) = setup_app().await;
+    let (app, store, _fsm) = setup_app().await;
 
     let (st, study) = call(
         &app,
@@ -944,6 +1037,7 @@ async fn csv_import_previews_and_never_silently_imports_invalid_rows() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let mixed_csv = "\
 language,prompt,option_a,option_b,option_c,option_d,correct_option,explanation,citation_ref
@@ -1013,6 +1107,7 @@ async fn create_question_rejects_visual_spec_without_side_effects() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let q_count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM questions")
         .fetch_one(&store.db)
@@ -1147,6 +1242,7 @@ async fn test_visual_publication_serialization_and_rejection() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let (st, question) = call(
         &app,
@@ -1182,7 +1278,7 @@ async fn test_visual_publication_serialization_and_rejection() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1212,7 +1308,7 @@ async fn test_visual_publication_serialization_and_rejection() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1270,6 +1366,7 @@ async fn test_visual_durable_identical_replay_without_active_job() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let (st, question) = call(
         &app,
@@ -1304,7 +1401,7 @@ async fn test_visual_durable_identical_replay_without_active_job() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1378,6 +1475,7 @@ async fn test_visual_fsm_compensation_outside_sql_transaction() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid).await;
 
     let (st, question) = call(
         &app,
@@ -1412,7 +1510,7 @@ async fn test_visual_fsm_compensation_outside_sql_transaction() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1584,6 +1682,7 @@ async fn remote_couch_retry_preserves_reserved_document_until_expiry() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let study_id = study["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &study_id).await;
     let (status, question) = call(
         &app,
         "POST",
@@ -1611,7 +1710,7 @@ async fn remote_couch_retry_preserves_reserved_document_until_expiry() {
         None,
         Some(json!({
             "template_id":"chart_template","template_version":1,"mapping":{},
-            "config":{},"rows":[],"width":800,"height":480,"scale":2,
+            "config":{},"source":{"project":"p","report":"r","dataset":"d"},"width":800,"height":480,"scale":2,
             "ttl_seconds":600
         })),
     )
@@ -1716,7 +1815,7 @@ async fn remote_couch_retry_preserves_reserved_document_until_expiry() {
         None,
         Some(json!({
             "template_id":"chart_template","template_version":1,"mapping":{},
-            "config":{},"rows":[],"width":800,"height":480,"scale":2,
+            "config":{},"source":{"project":"p","report":"r","dataset":"d"},"width":800,"height":480,"scale":2,
             "ttl_seconds":600
         })),
     )
@@ -1840,6 +1939,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_a = study_a["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_a).await;
 
     let (st, q_a1) = call(
         &app,
@@ -1890,7 +1990,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -1954,6 +2054,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_a2 = study_a2["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_a2).await;
 
     // Negative Regression 2: Wrong owned study (calling Study A2 with Question A1 and A1 receipt)
     let (st, _) = call(
@@ -1986,6 +2087,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_b = study_b["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_b).await;
 
     let (st, q_b) = call(
         &app,
@@ -2047,7 +2149,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -2101,6 +2203,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
     let sid_c = study_c["id"].as_str().unwrap().to_string();
+    attach_render_source(&store, &sid_c).await;
 
     let (st, q_c) = call(
         &app,
@@ -2133,7 +2236,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
             "template_version": 1,
             "mapping": {},
             "config": {},
-            "rows": [],
+            "source": {"project":"p","report":"r","dataset":"d"},
             "width": 800,
             "height": 480,
             "scale": 2,
@@ -2206,4 +2309,201 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
         .await
         .unwrap();
     assert_eq!(status_after, "expired");
+}
+
+#[tokio::test]
+async fn source_recheck_blocks_first_png_persistence_but_keeps_completed_retry_after_job_deletion()
+{
+    use axum::http::HeaderMap;
+    use std::sync::atomic::AtomicU16;
+    #[derive(Clone)]
+    struct Upstream {
+        status: Arc<AtomicU16>,
+        gets: Arc<AtomicUsize>,
+        limited: Arc<std::sync::atomic::AtomicBool>,
+    }
+    fn descriptor(id: &str) -> Value {
+        json!({"job_id":id,"template_id":"chart_template","template_version":1,"mapping":{},"config":{},"fields":[{"name":"value","label":"Value","type":"float","role":"measure","missing_means":"no_data"}],"rows":[{"value":1}],"width":800,"height":480,"scale":2,"expires_at":certifications_api::core::now()+600})
+    }
+    let state = Upstream {
+        status: Arc::new(AtomicU16::new(200)),
+        gets: Arc::new(AtomicUsize::new(0)),
+        limited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let create_state = state.clone();
+    let get_state = state.clone();
+    let delete_state = state.clone();
+    let upstream = Router::new()
+        .route(
+            "/me/render_jobs",
+            axum::routing::post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let state = create_state.clone();
+                async move {
+                    assert_eq!(headers["x-uuid"], "live-owner");
+                    assert!(headers.get("x-reports-service-key").is_none());
+                    assert!(body.get("rows").is_none());
+                    assert!(body.get("originating_scope").is_none());
+                    if state.limited.load(Ordering::SeqCst) {
+                        return axum::response::Response::builder()
+                            .status(429)
+                            .header("retry-after", "60")
+                            .body(Body::from("{}"))
+                            .unwrap();
+                    }
+                    axum::response::Response::builder()
+                        .status(201)
+                        .header("content-type", "application/json")
+                        .body(Body::from(descriptor("live-job").to_string()))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/me/render_jobs/{id}",
+            axum::routing::get(move |headers: HeaderMap, Path(id): Path<String>| {
+                let state = get_state.clone();
+                async move {
+                    assert_eq!(headers["x-uuid"], "live-owner");
+                    state.gets.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::from_u16(state.status.load(Ordering::SeqCst)).unwrap(),
+                        Json(descriptor(&id)),
+                    )
+                }
+            })
+            .delete(move || {
+                let state = delete_state.clone();
+                async move {
+                    state.status.store(404, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let reports =
+        certifications_api::dal::reports::HttpReports::client(&base, reqwest::Client::new());
+    let (app, store, fsm) = setup_app_with_reports(reports).await;
+    let (_, study) = call(
+        &app,
+        "POST",
+        "/studies",
+        "live-owner",
+        None,
+        Some(json!({"title":"Live source"})),
+    )
+    .await;
+    let sid = study["id"].as_str().unwrap();
+    attach_render_source(&store, sid).await;
+    let (_,question)=call(&app,"POST",&format!("/studies/{sid}/questions"),"live-owner",None,Some(json!({"language":"en","prompt":"Q?","alternatives":[{"id":"a","text":"A"},{"id":"b","text":"B"}],"correct_id":"a","explanation":"Reason"}))).await;
+    let qid = question["id"].as_str().unwrap();
+    let version = question["version_id"].as_str().unwrap();
+    let prepare = json!({"template_id":"chart_template","template_version":1,"mapping":{},"config":{},"source":{"project":"p","report":"r","dataset":"d"},"ttl_seconds":600});
+    state.limited.store(true, Ordering::SeqCst);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/studies/{sid}/questions/{qid}/visual_jobs"))
+                .header("x-uuid", "live-owner")
+                .header("content-type", "application/json")
+                .body(Body::from(prepare.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["retry-after"], "60");
+    state.limited.store(false, Ordering::SeqCst);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{sid}/questions/{qid}/visual_jobs"),
+            "live-owner",
+            None,
+            Some(prepare)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let upload = json!({"question_version_id":version,"render_job_id":"live-job","png_base64":make_test_png(1600,960),"expected_width":800,"expected_height":480,"expected_scale":2});
+    let docs = certifications_api::dal::memory_docs(&store.docs).unwrap();
+    let before_docs = docs.len();
+    let before_puts = fsm.put_count();
+    for (upstream_status, expected) in [(403, 404), (404, 404), (409, 409)] {
+        state.status.store(upstream_status, Ordering::SeqCst);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/studies/{sid}/questions/{qid}/visuals"),
+                "live-owner",
+                None,
+                Some(upload.clone())
+            )
+            .await
+            .0
+            .as_u16(),
+            expected
+        );
+        assert_eq!(fsm.put_count(), before_puts);
+        assert_eq!(docs.len(), before_docs);
+    }
+    state.status.store(200, Ordering::SeqCst);
+    sqlx::query("UPDATE sources SET status='failed' WHERE study_id=$1 AND source_kind='report'")
+        .bind(sid)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{sid}/questions/{qid}/visuals"),
+            "live-owner",
+            None,
+            Some(upload.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fsm.put_count(), before_puts);
+    assert_eq!(docs.len(), before_docs);
+    sqlx::query("UPDATE sources SET status='ready' WHERE study_id=$1 AND source_kind='report'")
+        .bind(sid)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    let (status, first) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/questions/{qid}/visuals"),
+        "live-owner",
+        None,
+        Some(upload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let gets = state.gets.load(Ordering::SeqCst);
+    let puts = fsm.put_count();
+    let doc_count = docs.len();
+    assert_eq!(state.status.load(Ordering::SeqCst), 404);
+    let (status, retry) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/questions/{qid}/visuals"),
+        "live-owner",
+        None,
+        Some(upload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(first, retry);
+    assert_eq!(state.gets.load(Ordering::SeqCst), gets);
+    assert_eq!(fsm.put_count(), puts);
+    assert_eq!(docs.len(), doc_count);
+    server.abort();
 }

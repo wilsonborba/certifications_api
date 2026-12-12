@@ -1248,12 +1248,13 @@ pub async fn import_csv(
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrepareVisualJobInput {
     pub template_id: String,
     pub template_version: i64,
     pub mapping: std::collections::BTreeMap<String, Vec<String>>,
     pub config: Value,
-    pub rows: Vec<Value>,
+    pub source: crate::dal::reports::RenderSource,
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub scale: Option<i64>,
@@ -1267,13 +1268,18 @@ pub struct PreparedVisualJobResult {
     pub render_job: crate::dal::reports::RenderJobDescriptor,
 }
 
+pub enum PreparedVisualJobOutcome {
+    Created(Box<PreparedVisualJobResult>),
+    Limited { retry_after_seconds: u64 },
+}
+
 pub async fn prepare_question_visual_job(
     store: &Store,
     caller: &CallerIdentity,
     study_id: &str,
     question_id: &str,
     input: PrepareVisualJobInput,
-) -> Result<PreparedVisualJobResult> {
+) -> Result<PreparedVisualJobOutcome> {
     let lifecycle =
         sqlx::query("SELECT owner_id, quiz_id, status, expires_at FROM studies WHERE id = $1")
             .bind(study_id)
@@ -1331,6 +1337,37 @@ pub async fn prepare_question_visual_job(
     }
     let qv_id = item.question_version_id.clone();
 
+    let reference = format!(
+        "{}/{}/{}",
+        input.source.project, input.source.report, input.source.dataset
+    );
+    crate::domain::studies::parse_report_external_ref(&reference)?;
+    if input.source.filters.len() > 32
+        || input.source.filters.iter().any(|(key, value)| {
+            !key.starts_with("f.")
+                || key.len() > 128
+                || value.len() > 1024
+                || key.chars().any(char::is_control)
+                || value.chars().any(char::is_control)
+        })
+        || input
+            .source
+            .lang
+            .as_deref()
+            .is_some_and(|language| !matches!(language, "en" | "pt-BR" | "th"))
+    {
+        return Err(Error::unprocessable(
+            "invalid_render_source: Invalid dataset query",
+        ));
+    }
+    let attached:Option<String>=sqlx::query_scalar("SELECT id FROM sources WHERE study_id=$1 AND owner_id=$2 AND source_kind='report' AND status='ready' AND external_ref=$3 AND selection_kind='all' AND selection_spec='' ORDER BY created_at,id LIMIT 1")
+        .bind(study_id).bind(&caller.user_id).bind(&reference).fetch_optional(&store.db).await?;
+    let attached = attached.ok_or_else(|| {
+        Error::forbidden(
+            "render_source_not_attached: Choose a ready report dataset attached to this study",
+        )
+    })?;
+
     let width = input.width.unwrap_or(800);
     let height = input.height.unwrap_or(480);
     let scale = input.scale.unwrap_or(2);
@@ -1351,9 +1388,9 @@ pub async fn prepare_question_visual_job(
             "invalid_dimensions: width*scale and height*scale must not exceed 4096",
         ));
     }
-    if !(60..=3600).contains(&ttl_seconds) {
+    if !(60..=900).contains(&ttl_seconds) {
         return Err(Error::unprocessable(
-            "invalid_ttl: ttl_seconds must be between 60 and 3600",
+            "invalid_ttl: ttl_seconds must be between 60 and 900",
         ));
     }
 
@@ -1362,23 +1399,55 @@ pub async fn prepare_question_visual_job(
         template_version: input.template_version,
         mapping: input.mapping,
         config: input.config,
-        rows: input.rows,
+        source: input.source,
         width,
         height,
         scale,
         ttl_seconds: Some(ttl_seconds),
-        originating_scope: Some(format!("certifications:question:{}", qv_id)),
     };
 
-    let render_job = store
+    let render_job = match store
         .reports
         .create_render_job(&caller.user_id, &job_input)
-        .await?;
+        .await?
+    {
+        crate::dal::reports::CreateRenderJobOutcome::Created(job) => job,
+        crate::dal::reports::CreateRenderJobOutcome::Limited {
+            retry_after_seconds,
+        } => {
+            return Ok(PreparedVisualJobOutcome::Limited {
+                retry_after_seconds,
+            });
+        }
+    };
 
     let now_ts = now();
-    sqlx::query(
-        "INSERT INTO question_visual_jobs(id, render_job_id, owner_id, study_id, question_id, question_version_id, width, height, scale, expires_at, cleanup_status, cleanup_error, created_at)
-         VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', '', $11)",
+    if render_job.job_id.is_empty()
+        || render_job.template_id != job_input.template_id
+        || render_job.template_version != job_input.template_version
+        || render_job.mapping != job_input.mapping
+        || render_job.config != job_input.config
+        || render_job.width != width
+        || render_job.height != height
+        || render_job.scale != scale
+        || render_job.rows.is_empty()
+        || render_job.rows.len() > 1000
+        || serde_json::to_vec(&render_job.rows)
+            .map_err(|_| Error::unavailable())?
+            .len()
+            > 1024 * 1024
+        || render_job.expires_at <= now_ts
+        || render_job.expires_at > now_ts + ttl_seconds + 30
+    {
+        let _ = store
+            .reports
+            .delete_render_job(&caller.user_id, &render_job.job_id, true)
+            .await;
+        return Err(Error::unavailable());
+    }
+    let inserted=sqlx::query(
+        "INSERT INTO question_visual_jobs(id, render_job_id, owner_id, study_id, question_id, question_version_id, width, height, scale, expires_at, cleanup_status, cleanup_error, created_at, source_id)
+         VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', '', $11, $12)",
     )
     .bind(new_id())
     .bind(&render_job.job_id)
@@ -1391,14 +1460,27 @@ pub async fn prepare_question_visual_job(
     .bind(scale)
     .bind(render_job.expires_at)
     .bind(now_ts)
+    .bind(&attached)
     .execute(&store.db)
-    .await?;
+    .await;
 
-    Ok(PreparedVisualJobResult {
-        question_id: question_id.to_string(),
-        question_version_id: qv_id,
-        render_job,
-    })
+    if let Err(error) = inserted {
+        // The owner can discard their job even if source access was revoked.
+        // If this best-effort request fails, Reports owns its bounded expiry.
+        let _ = store
+            .reports
+            .delete_render_job(&caller.user_id, &render_job.job_id, true)
+            .await;
+        return Err(error.into());
+    }
+
+    Ok(PreparedVisualJobOutcome::Created(Box::new(
+        PreparedVisualJobResult {
+            question_id: question_id.to_string(),
+            question_version_id: qv_id,
+            render_job,
+        },
+    )))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1710,7 +1792,7 @@ async fn upload_question_visual_locked(
 
     // 3. Validate prepared render job descriptor
     let job_row = sqlx::query(
-        "SELECT owner_id, study_id, question_id, question_version_id, width, height, scale, expires_at
+        "SELECT owner_id, study_id, question_id, question_version_id, width, height, scale, expires_at, source_id
          FROM question_visual_jobs WHERE render_job_id = $1",
     )
     .bind(&input.render_job_id)
@@ -1782,6 +1864,36 @@ async fn upload_question_visual_locked(
     if input.expected_scale.is_some_and(|es| es != job_scale) {
         return Err(Error::unprocessable(
             "expected_scale_mismatch: Client expected_scale does not match job descriptor",
+        ));
+    }
+
+    let source_id: Option<String> = job_row.get("source_id");
+    let source_id = source_id.ok_or_else(|| {
+        Error::forbidden("render_source_not_attached: Prepared source is no longer attached")
+    })?;
+    let source_external_ref:String=sqlx::query_scalar("SELECT external_ref FROM sources WHERE id=$1 AND owner_id=$2 AND study_id=$3 AND source_kind='report' AND status='ready' AND selection_kind='all' AND selection_spec=''")
+        .bind(&source_id).bind(&caller.user_id).bind(study_id).fetch_optional(&store.db).await?.ok_or_else(||Error::forbidden("render_source_not_attached: Prepared source is no longer attached"))?;
+
+    // Reports rechecks this creator and the material source. Run this only for
+    // first persistence; the durable replay branch above survives job deletion.
+    let live_job = store
+        .reports
+        .get_render_job(&caller.user_id, &input.render_job_id)
+        .await?;
+    if live_job.job_id != input.render_job_id
+        || live_job.width != job_width
+        || live_job.height != job_height
+        || live_job.scale != job_scale
+        || live_job.expires_at < now()
+        || live_job.rows.is_empty()
+        || live_job.rows.len() > 1000
+        || serde_json::to_vec(&live_job.rows)
+            .map_err(|_| Error::unavailable())?
+            .len()
+            > 1024 * 1024
+    {
+        return Err(Error::conflict(
+            "source_changed: Prepared render job changed; prepare it again",
         ));
     }
 
@@ -2110,6 +2222,10 @@ async fn upload_question_visual_locked(
         .bind(&visual_id).bind(&next_qv_id).bind(&fsm_ref).bind(&payload_sha256)
         .bind(&owner_id).bind(study_id).bind(&quiz_id).bind(question_id).bind(&job_qv_id)
         .bind(&next_qv_id).bind(&next_quiz_version_id).bind(ts).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO question_visual_report_sources(visual_id,source_id,source_external_ref) SELECT $1,id,$2 FROM sources WHERE id=$3 AND owner_id=$4 AND study_id=$5 AND source_kind='report' AND status='ready'")
+            .bind(&visual_id).bind(&source_external_ref).bind(&source_id).bind(&caller.user_id).bind(study_id).execute(&mut *tx).await?;
+        let provenance:i64=sqlx::query_scalar("SELECT COUNT(*) FROM question_visual_report_sources WHERE visual_id=$1").bind(&visual_id).fetch_one(&mut *tx).await?;
+        if provenance!=1 {return Err(Error::forbidden("render_source_not_attached: Prepared source is no longer attached"));}
         for id in &visual_ids {
             sqlx::query("INSERT INTO question_version_visual_refs(question_version_id, visual_id) VALUES($1,$2)")
                 .bind(&next_qv_id).bind(id).execute(&mut *tx).await?;

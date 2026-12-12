@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add canonical immutable question visuals ([`5aa1efd`](https://github.com/wilsonborba/certifications_api/commit/5aa1efdb35ea7b5c2c8179133ee1fc08495c1e65))
 - *(authoring)* Integrate immutable question visual versions (#50) ([`dadc2ff`](https://github.com/wilsonborba/certifications_api/commit/dadc2ffb822ca0709b8c10b99a84e6f4fba55a6e))
 - *(delivery)* Stage verified releases and stream native downloads (#52) ([`4bf47f0`](https://github.com/wilsonborba/certifications_api/commit/4bf47f037a5b9a7e88d8c4ba6c0523758c957bdd))
+- *(visuals)* Use owner-scoped Reports datasets and render jobs (#54) ([`da58045`](https://github.com/wilsonborba/certifications_api/commit/da580454fa96720951c43020a63ea4f6713c3bfe))
 
 ### 🐛 Bug Fixes
 
@@ -111,6 +112,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(release)* Provision shipped document contracts and identify v2 candidate (#46) ([`09f96db`](https://github.com/wilsonborba/certifications_api/commit/09f96db23adc0948d16e3d1c2f4f1bec7be60145))
 - *(release)* Run prepared service as the unprivileged project owner (#46) ([`13ceac0`](https://github.com/wilsonborba/certifications_api/commit/13ceac07216d798014cf57af401f01a5e5e8960d))
 - *(generation)* Use bounded long deadlines for Cortex chats (#55) ([`eb9aae2`](https://github.com/wilsonborba/certifications_api/commit/eb9aae2603635077fa5dadeb7a2e4bfe71750ac1))
+- *(release)* Run prepared service as the unprivileged project owner (#46) ([`25e3c4f`](https://github.com/wilsonborba/certifications_api/commit/25e3c4f1f45a2f9308615d785053f638e375ffbd))
+- *(visuals)* Bind authorized sources through persistence and publication (#54) ([`46a7577`](https://github.com/wilsonborba/certifications_api/commit/46a757731ffa53aaa6ffe5d47aad3e3778ab3afb))
 
 ### 💼 Other Changes
 
@@ -155,6 +158,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(shared)* Drop legacy local plans/waitlist/tickets tables in favor of central api_for_apps (#28, #34) ([`a1ba25c`](https://github.com/wilsonborba/certifications_api/commit/a1ba25cc762a293b51fdc2e31480c63897ebb7bb))
 - *(studies)* Bundle history filter arguments ([`b0d7626`](https://github.com/wilsonborba/certifications_api/commit/b0d7626f242ee6ccbbc5b9280387b6bb6d88c1c6))
 - *(studies)* Integrate shared history filter parameters ([`c6ae716`](https://github.com/wilsonborba/certifications_api/commit/c6ae71696f50154f88147f625ca427ea62d982f0))
+- *(visuals)* Bound the prepared outcome stack size (#54) ([`7b7e0c9`](https://github.com/wilsonborba/certifications_api/commit/7b7e0c9bc2de1d72084b8091aac3f7e17fb86205))
 
 ### 📚 Documentation
 
@@ -178,6 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(changelog)* Record release stream integrity check ([`58599f2`](https://github.com/wilsonborba/certifications_api/commit/58599f26b334b3a72dbfddf63a93f5a50c2b06c3))
 - *(changelog)* Record consolidated v2 readiness candidate ([`fa2b799`](https://github.com/wilsonborba/certifications_api/commit/fa2b799d2c59a366a9db53f932fa96593c1e92bc))
 - *(changelog)* Record unprivileged release service identity ([`1accd30`](https://github.com/wilsonborba/certifications_api/commit/1accd30a706498c0c1263c78380ce9faf454a896))
+- *(changelog)* Record Cortex synchronous chat deadlines ([`3a6367d`](https://github.com/wilsonborba/certifications_api/commit/3a6367dafe038994b735eb1fd1eb42db8c23a516))
+- *(changelog)* Record owner-authorized visual rendering ([`78b0b3c`](https://github.com/wilsonborba/certifications_api/commit/78b0b3c7fa32f8149e7ecb41f157f99d2d6f49dd))
+- *(changelog)* Record visual source provenance and live rechecks ([`0ef5d8c`](https://github.com/wilsonborba/certifications_api/commit/0ef5d8ca70b7bb7ab468ef865022a15a55bccc22))
+- *(changelog)* Record prepared visual outcome layout ([`6750b6d`](https://github.com/wilsonborba/certifications_api/commit/6750b6d9256878dbaf4b1654d51647796037e218))
 
 ### 🎨 Styling
 
@@ -210,6 +218,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(gitflow)* Integrate verified cutover tooling for #46 ([`16f0339`](https://github.com/wilsonborba/certifications_api/commit/16f03394b414c8719cd29fc2f7b898c1f03e2227))
 - *(integration)* Include scoped Media and Annotations imports (#53) ([`e1741ce`](https://github.com/wilsonborba/certifications_api/commit/e1741ce8ca142978867fc0bf9828d86ee1bc78e1))
 - *(integration)* Include verified native delivery (#52) ([`2fecfb8`](https://github.com/wilsonborba/certifications_api/commit/2fecfb8c4a5892973022843c4a6d0e68974bc87c))
+- *(gitflow)* Integrate reviewed v2 storage, delivery, and provisioning (#46) ([`da57712`](https://github.com/wilsonborba/certifications_api/commit/da57712c60e768456ef6565582343d832def01f3))
+- *(gitflow)* Integrate unprivileged Certifications service configuration (#46) ([`48d26a1`](https://github.com/wilsonborba/certifications_api/commit/48d26a14fb091b43233cc41d95dcd6afcca8a19c))
+- *(gitflow)* Integrate bounded Cortex generation calls (#55) ([`6ef1a3f`](https://github.com/wilsonborba/certifications_api/commit/6ef1a3f56ee40124b7127c51b6e057c59a502fc6))
+- *(gitflow)* Integrate user-scoped Reports and visual publication checks (#54) ([`72f8b0c`](https://github.com/wilsonborba/certifications_api/commit/72f8b0c813a32ebac142eede9efd2f08b2ad7199))
 ## [1.0.0] - 2026-09-08
 
 ### 🚀 Features

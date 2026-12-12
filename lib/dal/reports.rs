@@ -25,18 +25,30 @@ pub struct ReadableReportDataset {
     pub dataset: Value,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderSource {
+    pub project: String,
+    pub report: String,
+    pub dataset: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filters: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateRenderJobInput {
     pub template_id: String,
     pub template_version: i64,
     pub mapping: BTreeMap<String, Vec<String>>,
     pub config: Value,
-    pub rows: Vec<Value>,
+    pub source: RenderSource,
     pub width: i64,
     pub height: i64,
     pub scale: i64,
     pub ttl_seconds: Option<i64>,
-    pub originating_scope: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -47,10 +59,17 @@ pub struct RenderJobDescriptor {
     pub mapping: BTreeMap<String, Vec<String>>,
     pub config: Value,
     pub rows: Vec<Value>,
+    pub fields: Vec<Value>,
     pub width: i64,
     pub height: i64,
     pub scale: i64,
     pub expires_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub enum CreateRenderJobOutcome {
+    Created(RenderJobDescriptor),
+    Limited { retry_after_seconds: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +193,14 @@ pub trait ReportsClient: Send + Sync {
         &'a self,
         _user_id: &'a str,
         _input: &'a CreateRenderJobInput,
+    ) -> BoxFuture<'a, Result<CreateRenderJobOutcome>> {
+        Box::pin(async { Err(Error::unavailable()) })
+    }
+
+    fn get_render_job<'a>(
+        &'a self,
+        _user_id: &'a str,
+        _job_id: &'a str,
     ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
         Box::pin(async { Err(Error::unavailable()) })
     }
@@ -235,7 +262,6 @@ impl ReportsClient for DisabledReports {
 
 pub struct HttpReports {
     base_url: String,
-    service_key: String,
     http: reqwest::Client,
 }
 
@@ -244,20 +270,60 @@ impl HttpReports {
     const MAX_DATASET_ROWS: usize = 5000;
     const DATASET_PAGE_ROWS: usize = 5000;
     const MAX_DATASET_BYTES: usize = 25 * 1024 * 1024;
-    pub fn client(
-        base_url: &str,
-        service_key: &str,
-        http: reqwest::Client,
-    ) -> Arc<dyn ReportsClient> {
+    pub fn client(base_url: &str, http: reqwest::Client) -> Arc<dyn ReportsClient> {
         let base = base_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return Arc::new(DisabledReports);
         }
         Arc::new(Self {
             base_url: base.to_string(),
-            service_key: service_key.trim().to_string(),
             http,
         })
+    }
+
+    fn render_error(status: StatusCode, reading: bool) -> Error {
+        match status {
+            StatusCode::NOT_FOUND | StatusCode::GONE => Error::missing(),
+            StatusCode::FORBIDDEN if reading => Error::missing(),
+            StatusCode::FORBIDDEN => {
+                Error::forbidden("report_access_denied: The dataset or template is not available")
+            }
+            StatusCode::UNAUTHORIZED => {
+                Error::unauthorized("identity_required: Authentication required")
+            }
+            StatusCode::CONFLICT => {
+                Error::conflict("source_changed: Report data changed; reload the dataset")
+            }
+            StatusCode::BAD_REQUEST => Error::bad("invalid_render_job: Invalid render job request"),
+            StatusCode::UNPROCESSABLE_ENTITY => Error::unprocessable(
+                "invalid_render_job: The selected data or template cannot render",
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE => Error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "render_job_too_large: The selected dataset exceeds the render limit".into(),
+            ),
+            _ => Error::unavailable(),
+        }
+    }
+    async fn read_render_descriptor(
+        mut response: reqwest::Response,
+    ) -> Result<RenderJobDescriptor> {
+        // The owner-render contract bounds the entire descriptor to1MiB.
+        const MAX: usize = 1024 * 1024;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX as u64)
+        {
+            return Err(Error::unavailable());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::unavailable())? {
+            if bytes.len().saturating_add(chunk.len()) > MAX {
+                return Err(Error::unavailable());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| Error::unavailable())
     }
 
     async fn fetch_project_reports(
@@ -647,32 +713,62 @@ impl ReportsClient for HttpReports {
         &'a self,
         user_id: &'a str,
         input: &'a CreateRenderJobInput,
-    ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
+    ) -> BoxFuture<'a, Result<CreateRenderJobOutcome>> {
         Box::pin(async move {
-            if self.service_key.is_empty() {
-                return Err(Error::unavailable());
-            }
-            let mut req = self
+            let response = self
                 .http
-                .post(format!("{}/render_jobs", self.base_url))
-                .header("x-uuid", user_id);
-            if !self.service_key.is_empty() {
-                req = req.header("x-reports-service-key", &self.service_key);
-            }
-            let resp = req
+                .post(format!("{}/me/render_jobs", self.base_url))
+                .header("x-uuid", user_id)
                 .json(input)
                 .send()
                 .await
                 .map_err(|_| Error::unavailable())?;
-            if !resp.status().is_success() {
-                return Err(Error::unavailable());
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after_seconds = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 900);
+                return Ok(CreateRenderJobOutcome::Limited {
+                    retry_after_seconds,
+                });
             }
-            resp.json::<RenderJobDescriptor>()
-                .await
-                .map_err(|_| Error::unavailable())
+            if !response.status().is_success() {
+                return Err(Self::render_error(response.status(), false));
+            }
+            Ok(CreateRenderJobOutcome::Created(
+                Self::read_render_descriptor(response).await?,
+            ))
         })
     }
-
+    fn get_render_job<'a>(
+        &'a self,
+        user_id: &'a str,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
+        Box::pin(async move {
+            let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| Error::unavailable())?;
+            url.path_segments_mut()
+                .map_err(|_| Error::unavailable())?
+                .pop_if_empty()
+                .push("me")
+                .push("render_jobs")
+                .push(job_id);
+            let response = self
+                .http
+                .get(url)
+                .header("x-uuid", user_id)
+                .send()
+                .await
+                .map_err(|_| Error::unavailable())?;
+            if !response.status().is_success() {
+                return Err(Self::render_error(response.status(), true));
+            }
+            Self::read_render_descriptor(response).await
+        })
+    }
     fn delete_render_job<'a>(
         &'a self,
         user_id: &'a str,
@@ -680,24 +776,29 @@ impl ReportsClient for HttpReports {
         confirmed: bool,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if self.service_key.is_empty() {
-                return Err(Error::unavailable());
-            }
-            let mut req = self
+            let mut url = reqwest::Url::parse(&self.base_url).map_err(|_| Error::unavailable())?;
+            url.path_segments_mut()
+                .map_err(|_| Error::unavailable())?
+                .pop_if_empty()
+                .push("me")
+                .push("render_jobs")
+                .push(job_id);
+            url.query_pairs_mut()
+                .append_pair("confirmed", if confirmed { "true" } else { "false" });
+            let response = self
                 .http
-                .delete(format!(
-                    "{}/render_jobs/{}?confirmed={}",
-                    self.base_url, job_id, confirmed
-                ))
-                .header("x-uuid", user_id);
-            if !self.service_key.is_empty() {
-                req = req.header("x-reports-service-key", &self.service_key);
+                .delete(url)
+                .header("x-uuid", user_id)
+                .send()
+                .await
+                .map_err(|_| Error::unavailable())?;
+            if response.status().is_success()
+                || matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE)
+            {
+                Ok(())
+            } else {
+                Err(Error::unavailable())
             }
-            let resp = req.send().await.map_err(|_| Error::unavailable())?;
-            if !resp.status().is_success() && resp.status() != StatusCode::NOT_FOUND {
-                return Err(Error::unavailable());
-            }
-            Ok(())
         })
     }
 }
