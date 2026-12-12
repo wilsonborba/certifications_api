@@ -154,7 +154,6 @@ fn settings(base: &str, database_url: String) -> Settings {
         annotations_url: base.into(),
         cortex_url: base.into(),
         reports_url: String::new(),
-        reports_service_key: String::new(),
         gateway_url: String::new(),
         certifications_service_key: String::new(),
         clamav: Default::default(),
