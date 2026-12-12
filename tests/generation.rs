@@ -2455,6 +2455,10 @@ async fn real_envelopes_preserve_terminal_correlation_without_replaying_unusable
         )
         .await;
         let job_id = job["id"].as_str().unwrap();
+        let document_count_before = match &store.docs {
+            certifications_api::dal::documents::Documents::Memory(documents) => documents.len(),
+            _ => panic!("This regression requires isolated in-memory documents"),
+        };
         let worker = tokio::spawn(generations::run_queue_worker(store.clone()));
         let failed = wait_for_job_status(&app, job_id, "failed").await;
         let expected = if mode == "unavailable" {
@@ -2538,6 +2542,12 @@ async fn real_envelopes_preserve_terminal_correlation_without_replaying_unusable
             .await
             .unwrap();
         assert_eq!(quiz_count, 0);
+        match &store.docs {
+            certifications_api::dal::documents::Documents::Memory(documents) => {
+                assert_eq!(documents.len(), document_count_before)
+            }
+            _ => unreachable!(),
+        }
         let events: Vec<String> =
             sqlx::query_scalar("SELECT message FROM generation_events WHERE job_id=$1")
                 .bind(job_id)
