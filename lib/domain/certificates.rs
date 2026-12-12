@@ -62,6 +62,37 @@ pub struct PublicCertificateVerification {
     pub activity_summary: ActivitySummary,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct CertificatePage {
+    pub items: Vec<CertificateRecord>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub async fn list_my_certificates(
+    store: &Store,
+    caller: &CallerIdentity,
+    limit: i64,
+    offset: i64,
+) -> Result<CertificatePage> {
+    if !(1..=50).contains(&limit) || offset < 0 {
+        return Err(Error::unprocessable(
+            "invalid_pagination: limit must be 1 to 50 and offset nonnegative",
+        ));
+    }
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM certificates c JOIN certificate_holders h ON h.id=c.holder_id WHERE h.owner_id=$1")
+        .bind(&caller.user_id).fetch_one(&store.db).await?;
+    let rows=sqlx::query("SELECT c.id,c.holder_id,c.quiz_id,c.attempt_id,c.verification_code,c.status,c.issued_at,c.revoked_at,c.holder_name_snapshot,c.quiz_title_snapshot,c.score_correct_snapshot,c.score_total_snapshot,c.revocation_reason FROM certificates c JOIN certificate_holders h ON h.id=c.holder_id WHERE h.owner_id=$1 ORDER BY c.issued_at DESC,c.id DESC LIMIT $2 OFFSET $3")
+        .bind(&caller.user_id).bind(limit).bind(offset).fetch_all(&store.db).await?;
+    Ok(CertificatePage {
+        items: rows.iter().map(map_cert_row).collect(),
+        total,
+        limit,
+        offset,
+    })
+}
+
 pub async fn get_my_identity(store: &Store, caller: &CallerIdentity) -> Result<HolderIdentity> {
     let row = sqlx::query("SELECT id, display_name FROM certificate_holders WHERE owner_id = $1")
         .bind(&caller.user_id)

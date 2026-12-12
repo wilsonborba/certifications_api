@@ -5,7 +5,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
@@ -14,12 +14,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
+struct CertificateListParams {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct IdentityBody {
     display_name: String,
 }
 
 pub fn routes() -> Router<App> {
     Router::new()
+        .route("/me/certificates", get(list_certificates))
         .route("/me/identity", get(get_identity).put(put_identity))
         .route(
             "/attempts/{attempt_id}/certificate",
@@ -82,4 +89,20 @@ async fn download_certificate_file(
         [(header::CONTENT_TYPE, content_type)],
         bytes,
     ))
+}
+
+async fn list_certificates(
+    State(app): State<App>,
+    SessionUser(caller): SessionUser,
+    Query(q): Query<CertificateListParams>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(
+        certificates::list_my_certificates(
+            &app.store,
+            &caller,
+            q.limit.unwrap_or(20),
+            q.offset.unwrap_or(0)
+        )
+        .await?
+    )))
 }
