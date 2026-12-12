@@ -167,12 +167,12 @@ async def list_completed_quizzes(request: Request) -> dict:
 @quiz_router.get("/completed/{quiz_id}")
 async def get_completed_quiz(quiz_id: str, request: Request) -> dict:
     db = DBAdapter()
-    caller_uuid = request.headers.get("x-uuid")
+    user_uuid_id = request.headers.get("x-uuid")
     with db.session_scope() as session:
         quiz = session.get(CompletedQuiz, quiz_id)
         if not quiz or quiz.status != "active":
             raise HTTPException(status_code=404, detail="Quiz not found")
-        if quiz.visibility == "private" and not _same_user(quiz.owner_id, caller_uuid):
+        if quiz.visibility == "private" and not _same_user(quiz.owner_id, user_uuid_id):
             raise HTTPException(status_code=403, detail="Access denied to private quiz")
         return {
             "data": {
@@ -294,7 +294,7 @@ async def submit_quiz_attempt(
 ) -> dict:
     db = DBAdapter()
     now = datetime.now(UTC)
-    caller_uuid = request.headers.get("x-uuid")
+    user_uuid_id = request.headers.get("x-uuid")
 
     with db.session_scope() as session:
         share = session.scalars(select(QuizShare).where(QuizShare.token == token)).first()
@@ -310,12 +310,12 @@ async def submit_quiz_attempt(
         # Increment usage & attempts
         share.current_uses += 1
         quiz.total_attempts += 1
-        if not _same_user(caller_uuid, quiz.owner_id):
+        if not _same_user(user_uuid_id, quiz.owner_id):
             quiz.third_party_attempts += 1
 
         attempt = QuizAttempt(
             quiz_id=quiz.id,
-            user_id=caller_uuid if caller_uuid else None,
+            user_id=user_uuid_id if user_uuid_id else None,
             user_name=payload.user_name,
             score=payload.score,
             correct_count=payload.correct_count,
@@ -426,14 +426,14 @@ async def render_shared_question_visual(token: str, question_id: str) -> Respons
 @quiz_router.get("/completed/{quiz_id}/leaderboard")
 async def get_quiz_leaderboard(quiz_id: str, request: Request) -> dict:
     db = DBAdapter()
-    caller_uuid = request.headers.get("x-uuid")
+    user_uuid_id = request.headers.get("x-uuid")
 
     with db.session_scope() as session:
         quiz = session.get(CompletedQuiz, quiz_id)
         if not quiz or quiz.status != "active":
             raise HTTPException(status_code=404, detail="Quiz not found")
 
-        if quiz.visibility == "private" and not _same_user(quiz.owner_id, caller_uuid):
+        if quiz.visibility == "private" and not _same_user(quiz.owner_id, user_uuid_id):
             raise HTTPException(status_code=403, detail="Leaderboard unavailable for private quiz")
 
         attempts = session.scalars(
