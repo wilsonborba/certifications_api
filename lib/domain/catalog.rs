@@ -1194,6 +1194,9 @@ struct PublicQuestionSearchRow {
     normalized_prompt: String,
     normalized_title: String,
     normalized_tags: String,
+    semantic_title: String,
+    semantic_body: String,
+    semantic_hash: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1275,11 +1278,28 @@ async fn build_public_question_search_projection(
         let doc_id: String = row.get("couch_doc_id");
         let doc = store.docs.get(&doc_id).await?;
         let prompt = doc["prompt"].as_str().ok_or_else(Error::unavailable)?;
+        // Only approved public display text enters the semantic projection.
+        // Canonical answers, explanations, citation/source metadata and flags
+        // stay in their original document and never reach the provider.
+        let alternatives = crate::domain::question_projection::alternatives(&doc["alternatives"]);
+        let choices = alternatives
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|choice| choice.as_str().or_else(|| choice["text"].as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!("{prompt}\nChoices:\n{choices}");
+        let (semantic_title, semantic_body, semantic_hash) =
+            crate::domain::semantic_search::public_source("Public question", &body);
         projection.rows.push(PublicQuestionSearchRow {
             question_version_id,
             normalized_prompt: normalize_public_search_text(prompt),
             normalized_title: normalize_public_search_text(&title),
             normalized_tags: normalized_tags.clone(),
+            semantic_title,
+            semantic_body,
+            semantic_hash,
         });
     }
     Ok(projection)
@@ -1305,24 +1325,43 @@ async fn replace_public_question_search_projection(
     quiz_id: &str,
     rows: &[PublicQuestionSearchRow],
 ) -> Result<()> {
-    sqlx::query("DELETE FROM public_question_search WHERE quiz_id = $1")
-        .bind(quiz_id)
-        .execute(&mut *connection)
-        .await?;
+    // Keep unchanged vectors on repeated backfills. Delete only memberships
+    // absent from the current public version; their vectors cascade away.
+    let current = rows
+        .iter()
+        .map(|row| row.question_version_id.as_str())
+        .collect::<HashSet<_>>();
+    let existing = existing_public_question_search_question_ids(connection, quiz_id).await?;
+    for question_version_id in existing {
+        if !current.contains(question_version_id.as_str()) {
+            sqlx::query(
+                "DELETE FROM public_question_search WHERE quiz_id=$1 AND question_version_id=$2",
+            )
+            .bind(quiz_id)
+            .bind(question_version_id)
+            .execute(&mut *connection)
+            .await?;
+        }
+    }
     for row in rows {
         sqlx::query(
             "INSERT INTO public_question_search
-             (question_version_id, quiz_id, normalized_prompt, normalized_title, normalized_tags)
-             VALUES($1, $2, $3, $4, $5)",
+             (question_version_id, quiz_id, normalized_prompt, normalized_title, normalized_tags,
+              semantic_title, semantic_body, semantic_hash)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+             ON CONFLICT(question_version_id,quiz_id) DO UPDATE SET
+               normalized_prompt=excluded.normalized_prompt, normalized_title=excluded.normalized_title,
+               normalized_tags=excluded.normalized_tags, semantic_title=excluded.semantic_title,
+               semantic_body=excluded.semantic_body, semantic_hash=excluded.semantic_hash",
         )
-        .bind(&row.question_version_id)
-        .bind(quiz_id)
-        .bind(&row.normalized_prompt)
-        .bind(&row.normalized_title)
-        .bind(&row.normalized_tags)
-        .execute(&mut *connection)
-        .await?;
+        .bind(&row.question_version_id).bind(quiz_id)
+        .bind(&row.normalized_prompt).bind(&row.normalized_title).bind(&row.normalized_tags)
+        .bind(&row.semantic_title).bind(&row.semantic_body).bind(&row.semantic_hash)
+        .execute(&mut *connection).await?;
     }
+    sqlx::query("DELETE FROM public_question_embeddings WHERE NOT EXISTS
+        (SELECT 1 FROM public_question_search p WHERE p.question_version_id=public_question_embeddings.question_version_id)")
+        .execute(&mut *connection).await?;
     Ok(())
 }
 
@@ -1449,14 +1488,44 @@ pub async fn list_catalog_questions(
         });
     let limit = query.limit.unwrap_or(20).clamp(1, 50) as usize;
     let offset = query.offset.unwrap_or(0).max(0) as usize;
+    let semantic = crate::domain::semantic_search::ranked_versions(store, &query).await;
     let mut sql = AnyQuery::new(
-        "WITH matching_origins AS (
+        "WITH scoped_origins AS (
            SELECT q.id AS source_quiz_id, q.active_version_id AS source_quiz_version_id,
                   qv.title AS source_quiz_title, qvq.question_version_id,
                   qquestion.question_id, qquestion.language, qquestion.couch_doc_id,
-                  qquestion.created_at AS question_created_at, question.origin AS question_origin,
-                  ROW_NUMBER() OVER (PARTITION BY qvq.question_version_id
-                                     ORDER BY qquestion.created_at DESC, q.id ASC) AS origin_rank
+                  qquestion.created_at AS question_created_at, question.origin AS question_origin, ",
+    );
+    if let Some(ref q) = q_filter {
+        sql.push(
+            "CASE WHEN EXISTS (SELECT 1 FROM public_question_search pqs
+          WHERE pqs.question_version_id=qquestion.id AND pqs.quiz_id=q.id
+            AND (pqs.normalized_prompt LIKE ",
+        );
+        sql.push_bind_text(q.clone());
+        sql.push(" ESCAPE '!' OR pqs.normalized_title LIKE ");
+        sql.push_bind_text(q.clone());
+        sql.push(" ESCAPE '!' OR pqs.normalized_tags LIKE ");
+        sql.push_bind_text(q.clone());
+        sql.push(" ESCAPE '!')) THEN 1 ELSE 0 END");
+    } else {
+        sql.push("1");
+    }
+    sql.push(" AS lexical_match, ");
+    if semantic.is_empty() {
+        sql.push("100000");
+    } else {
+        sql.push("CASE qquestion.id ");
+        for (rank, id) in semantic.iter().enumerate() {
+            sql.push(" WHEN ");
+            sql.push_bind_text(id);
+            sql.push(" THEN ");
+            sql.push_bind_i64(rank as i64);
+        }
+        sql.push(" ELSE 100000 END");
+    }
+    sql.push(
+        " AS semantic_rank
            FROM quizzes q
            JOIN quiz_versions qv ON qv.id = q.active_version_id
            JOIN quiz_version_questions qvq ON qvq.quiz_version_id = qv.id
@@ -1473,31 +1542,21 @@ pub async fn list_catalog_questions(
     );
     if let Some(language) = query.language.as_deref() {
         sql.push(" AND qquestion.language = ");
-        sql.push_bind_text(language.to_string());
+        sql.push_bind_text(language);
     }
     if let Some(origin) = query.origin.as_deref() {
         sql.push(" AND question.origin = ");
-        sql.push_bind_text(origin.to_string());
-    }
-    if let Some(ref q) = q_filter {
-        sql.push(
-            " AND EXISTS (SELECT 1 FROM public_question_search pqs
-                               WHERE pqs.question_version_id = qquestion.id
-                                 AND pqs.quiz_id = q.id
-                                 AND (pqs.normalized_prompt LIKE ",
-        );
-        sql.push_bind_text(q.clone());
-        sql.push(" ESCAPE '!' OR pqs.normalized_title LIKE ");
-        sql.push_bind_text(q.clone());
-        sql.push(" ESCAPE '!' OR pqs.normalized_tags LIKE ");
-        sql.push_bind_text(q.clone());
-        sql.push(" ESCAPE '!'))");
+        sql.push_bind_text(origin);
     }
     sql.push(
-        ") SELECT source_quiz_id, source_quiz_version_id, source_quiz_title,
-                 question_version_id, question_id, language, couch_doc_id, question_origin
-          FROM matching_origins WHERE origin_rank = 1
-          ORDER BY question_created_at DESC, question_version_id ASC LIMIT ",
+        "), matching_origins AS (
+           SELECT *, ROW_NUMBER() OVER (PARTITION BY question_version_id
+                ORDER BY lexical_match DESC, semantic_rank, question_created_at DESC, source_quiz_id) AS origin_rank
+           FROM scoped_origins WHERE lexical_match=1 OR semantic_rank<100000
+         ) SELECT source_quiz_id, source_quiz_version_id, source_quiz_title,
+                  question_version_id,question_id,language,couch_doc_id,question_origin
+           FROM matching_origins WHERE origin_rank=1
+           ORDER BY lexical_match DESC,semantic_rank,question_created_at DESC,question_version_id ASC LIMIT ",
     );
     sql.push_bind_i64((limit + 1) as i64);
     sql.push(" OFFSET ");
@@ -1513,10 +1572,16 @@ pub async fn list_catalog_questions(
         .collect::<Vec<_>>();
     let tags_by_quiz = public_quiz_tags(store, &quiz_ids).await?;
     let mut items = Vec::with_capacity(page_rows.len());
+    let mut scopes = Vec::with_capacity(page_rows.len());
     for row in page_rows {
         let quiz_id: String = row.get("source_quiz_id");
         let doc_id: String = row.get("couch_doc_id");
         let doc = store.docs.get(&doc_id).await?;
+        scopes.push((
+            quiz_id.clone(),
+            row.get::<String, _>("source_quiz_version_id"),
+            row.get::<String, _>("question_version_id"),
+        ));
         items.push(CatalogQuestionPreview {
             id: row.get("question_id"),
             question_version_id: row.get("question_version_id"),
@@ -1527,6 +1592,49 @@ pub async fn list_catalog_questions(
             prompt: doc["prompt"].as_str().unwrap_or("").to_string(),
             alternatives: crate::domain::question_projection::alternatives(&doc["alternatives"]),
         });
+    }
+    // Document/tag reads can await remote stores. Recheck exact public origins
+    // in one bounded query after those reads, immediately before returning.
+    if !scopes.is_empty() {
+        let mut current = AnyQuery::new("SELECT q.id AS quiz_id,q.active_version_id,m.question_version_id
+            FROM quizzes q JOIN quiz_version_questions m ON m.quiz_version_id=q.active_version_id
+            WHERE q.visibility='public' AND q.lifecycle_status='active'
+              AND (m.source_scope<>'reused_public_question_version'
+                OR (m.origin_quiz_id IS NOT NULL AND m.origin_quiz_version_id IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM quiz_versions ov JOIN quiz_version_questions om ON om.quiz_version_id=ov.id
+                    WHERE ov.id=m.origin_quiz_version_id AND ov.quiz_id=m.origin_quiz_id
+                      AND om.question_version_id=m.question_version_id))) AND (");
+        for (position, (quiz, version, question)) in scopes.iter().enumerate() {
+            if position > 0 {
+                current.push(" OR ");
+            }
+            current.push("(q.id=");
+            current.push_bind_text(quiz);
+            current.push(" AND q.active_version_id=");
+            current.push_bind_text(version);
+            current.push(" AND m.question_version_id=");
+            current.push_bind_text(question);
+            current.push(")");
+        }
+        current.push(")");
+        let allowed = current
+            .query()
+            .fetch_all(&store.db)
+            .await?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("quiz_id"),
+                    row.get::<String, _>("active_version_id"),
+                    row.get::<String, _>("question_version_id"),
+                )
+            })
+            .collect::<HashSet<_>>();
+        items = items
+            .into_iter()
+            .zip(scopes)
+            .filter_map(|(item, scope)| allowed.contains(&scope).then_some(item))
+            .collect();
     }
     Ok(PublicQuestionPage {
         items,
