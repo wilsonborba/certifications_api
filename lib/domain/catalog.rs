@@ -849,7 +849,9 @@ pub async fn get_public_quiz(
                 language: qr.get("language"),
                 origin: qr.get("origin"),
                 prompt: doc["prompt"].as_str().unwrap_or("").to_string(),
-                alternatives: doc["alternatives"].clone(),
+                alternatives: crate::domain::question_projection::alternatives(
+                    &doc["alternatives"],
+                ),
             });
         }
         if source_scope != "reused_public_question_version" {
@@ -1465,7 +1467,7 @@ pub async fn list_catalog_questions(
             language: row.get("language"),
             origin: row.get("question_origin"),
             prompt: doc["prompt"].as_str().unwrap_or("").to_string(),
-            alternatives: doc["alternatives"].clone(),
+            alternatives: crate::domain::question_projection::alternatives(&doc["alternatives"]),
         });
     }
     Ok(PublicQuestionPage {
