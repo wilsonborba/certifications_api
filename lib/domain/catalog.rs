@@ -474,40 +474,50 @@ pub async fn publish_study_quiz(
         ));
     }
 
-    // Manager correction: check every source; refuse publication if any source is a restricted report.
-    let source_rows = sqlx::query(
-        "SELECT source_kind, external_ref, is_restricted FROM sources WHERE study_id = $1",
+    // Unknown historical visual sources stay readable, not newly publishable.
+    let visual_rows=sqlx::query("SELECT candidate.visual_id, provenance.source_external_ref FROM (SELECT refs.visual_id FROM question_version_visual_refs refs JOIN quiz_version_questions membership ON membership.question_version_id=refs.question_version_id WHERE membership.quiz_version_id=$1 UNION SELECT visuals.id AS visual_id FROM question_visuals visuals JOIN quiz_version_questions membership ON membership.question_version_id=visuals.question_version_id WHERE membership.quiz_version_id=$1) candidate LEFT JOIN question_visual_report_sources provenance ON provenance.visual_id=candidate.visual_id")
+        .bind(&active_vid).fetch_all(&store.db).await?;
+    let mut report_refs: std::collections::BTreeSet<String> = sqlx::query_scalar(
+        "SELECT external_ref FROM sources WHERE study_id=$1 AND source_kind='report'",
     )
     .bind(study_id)
     .fetch_all(&store.db)
-    .await?;
-    for sr in source_rows {
-        let kind: String = sr.get("source_kind");
-        let is_restricted_col: i64 = sr.get("is_restricted");
-        if kind == "report" {
-            let ext: String = sr.get("external_ref");
-            let (project, report) = ext.trim().split_once('/').ok_or_else(|| {
+    .await?
+    .into_iter()
+    .collect();
+    for visual in visual_rows {
+        let reference: Option<String> = visual.get("source_external_ref");
+        report_refs.insert(reference.filter(|value| !value.is_empty()).ok_or_else(|| {
+            Error::unprocessable(
+                "unverified_visual_source: Replace the visual before publishing this quiz",
+            )
+        })?);
+    }
+    for reference in report_refs {
+        let (project, report, dataset) =
+            crate::domain::studies::parse_report_external_ref(&reference).map_err(|_| {
                 Error::unprocessable(
-                    "restricted_report_source: Cannot verify report permission; restricted report sources cannot be published",
+                    "restricted_report_source: Cannot prove the report source is public",
                 )
             })?;
-            let access = store
-                .reports
-                .check_report_access(&caller.user_id, project, report)
-                .await
-                .map_err(|_| {
-                    Error::unprocessable(
-                        "restricted_report_source: Cannot verify report permission; restricted report sources cannot be published",
-                    )
-                })?;
-            if access.is_restricted || is_restricted_col != 0 {
-                // If Reports now permits it, allow publication; if Reports still restricts it, refuse.
-                if access.is_restricted {
-                    return Err(Error::unprocessable(
-                        "restricted_report_source: A quiz with a restricted report source cannot be published; permit or replace the source first",
-                    ));
-                }
-            }
+        let access = store
+            .reports
+            .check_report_access(&caller.user_id, project, report)
+            .await
+            .map_err(|_| {
+                Error::unprocessable("restricted_report_source: Cannot verify report permission")
+            })?;
+        let material = store
+            .reports
+            .fetch_report_dataset(&caller.user_id, project, report, dataset)
+            .await
+            .map_err(|_| {
+                Error::unprocessable("restricted_report_source: Cannot verify dataset permission")
+            })?;
+        if access.is_restricted || material.is_restricted {
+            return Err(Error::unprocessable(
+                "restricted_report_source: A quiz with a restricted report dataset cannot be published",
+            ));
         }
     }
 

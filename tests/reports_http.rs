@@ -304,6 +304,7 @@ async fn reports_owner_render_jobs_and_dataset_queries_never_send_privileged_key
                                 "template_version": body.template_version,
                                 "mapping": body.mapping,
                                 "config": body.config,
+                                "fields": [{"name":"a","label":"A","type":"integer","role":"measure","missing_means":"no_data"}],
                                 "rows": [{"a":1}],
                                 "width": body.width,
                                 "height": body.height,
@@ -398,13 +399,15 @@ async fn reports_owner_render_jobs_and_dataset_queries_never_send_privileged_key
         height: 600,
         scale: 2,
         ttl_seconds: Some(300),
-        originating_scope: None,
     };
 
-    let desc = client
+    let certifications_api::dal::reports::CreateRenderJobOutcome::Created(desc) = client
         .create_render_job("author-owner", &input)
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("unexpected rate limit")
+    };
     assert_eq!(desc.job_id, "job-123");
     assert_eq!(
         auth_seen_clone.render_job_key.lock().unwrap().as_deref(),
