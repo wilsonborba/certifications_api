@@ -818,6 +818,41 @@ fn map_cert_row(r: &sqlx::any::AnyRow) -> CertificateRecord {
     }
 }
 
+/// Reads an existing certificate without eligibility checks, holder creation,
+/// rendering or issuance. Revoked snapshots remain readable by the attempt owner.
+pub async fn get_attempt_certificate(
+    store: &Store,
+    caller: &CallerIdentity,
+    attempt_id: &str,
+) -> Result<CertificateRecord> {
+    let owner: String = sqlx::query_scalar("SELECT owner_id FROM attempts WHERE id=$1")
+        .bind(attempt_id)
+        .fetch_optional(&store.db)
+        .await?
+        .ok_or_else(Error::missing)?;
+    require_owner(caller, &owner)?;
+    certificate_for_attempt(store, attempt_id)
+        .await?
+        .ok_or_else(|| {
+            Error(
+                axum::http::StatusCode::NOT_FOUND,
+                "certificate_not_found: This attempt has no issued certificate".into(),
+            )
+        })
+}
+
+async fn certificate_for_attempt(
+    store: &Store,
+    attempt_id: &str,
+) -> Result<Option<CertificateRecord>> {
+    let row = sqlx::query(
+        "SELECT id, holder_id, quiz_id, attempt_id, verification_code, status, issued_at, revoked_at,
+                holder_name_snapshot, quiz_title_snapshot, score_correct_snapshot, score_total_snapshot,
+                revocation_reason FROM certificates WHERE attempt_id=$1",
+    ).bind(attempt_id).fetch_optional(&store.db).await?;
+    Ok(row.as_ref().map(map_cert_row))
+}
+
 pub async fn issue_or_get_certificate(
     store: &Store,
     caller: &CallerIdentity,
@@ -962,6 +997,9 @@ pub async fn issue_or_get_certificate(
     .await;
 
     if let Err(err) = inserted {
+        let unique_conflict = err
+            .as_database_error()
+            .is_some_and(|db| db.is_unique_violation());
         // An acknowledgement can fail after commit. Preserve both assets unless
         // a successful read proves that this certificate was not stored.
         let receipt =
@@ -981,6 +1019,13 @@ pub async fn issue_or_get_certificate(
                     crate::domain::cleanup::delete_fsm_or_queue(store, &img_ref).await;
                 pdf_cleanup?;
                 img_cleanup?;
+                // A concurrent issuer may have won the unique attempt index.
+                // Our unreferenced assets are compensated before returning it.
+                if unique_conflict
+                    && let Some(existing) = certificate_for_attempt(store, attempt_id).await?
+                {
+                    return Ok(existing);
+                }
                 return Err(err.into());
             }
         }
