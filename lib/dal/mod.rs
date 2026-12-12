@@ -19,7 +19,7 @@ pub(crate) enum DatabaseBackend {
     Sqlite,
 }
 
-pub const SQLITE_MIGRATIONS: [&str; 22] = [
+pub const SQLITE_MIGRATIONS: [&str; 23] = [
     include_str!("../../migrations/001_v2_schema.sql"),
     include_str!("../../tests/sqlite/002_v2_studies_sources.sql"),
     include_str!("../../tests/sqlite/003_v2_generation_events.sql"),
@@ -42,6 +42,7 @@ pub const SQLITE_MIGRATIONS: [&str; 22] = [
     include_str!("../../tests/sqlite/021_v2_generation_launch_intent.sql"),
     include_str!("../../tests/sqlite/022_v2_manual_study_lifecycle.sql"),
     include_str!("../../tests/sqlite/023_v2_generation_provider_outcomes.sql"),
+    include_str!("../../tests/sqlite/024_v2_quiz_lifecycle_answer_knowledge.sql"),
 ];
 
 #[derive(Clone)]

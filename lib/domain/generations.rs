@@ -364,21 +364,20 @@ pub async fn start_generation(
         ));
     }
 
-    let target_quiz_id = input
+    let mut target_quiz_id = input
         .quiz_id
         .as_deref()
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
     if let Some(quiz_id) = target_quiz_id.as_deref() {
-        let target_ok = sqlx::query(
-            "SELECT id FROM quizzes WHERE id = $1 AND owner_id = $2 AND study_id = $3 AND visibility = 'private'",
-        )
-        .bind(quiz_id)
-        .bind(&caller.user_id)
-        .bind(study_id)
-        .fetch_optional(&store.db)
-        .await?;
+        let target_ok =
+            sqlx::query("SELECT id FROM quizzes WHERE id = $1 AND owner_id = $2 AND study_id = $3")
+                .bind(quiz_id)
+                .bind(&caller.user_id)
+                .bind(study_id)
+                .fetch_optional(&store.db)
+                .await?;
         if target_ok.is_none() {
             return Err(Error(
                 StatusCode::NOT_FOUND,
@@ -426,6 +425,15 @@ pub async fn start_generation(
     }
 
     let mut tx = store.db.begin().await?;
+    let existing_quiz =
+        crate::domain::lifecycle::lock_editable_study(store, &mut tx, study_id, caller).await?;
+    if target_quiz_id.is_some() && target_quiz_id != existing_quiz {
+        return Err(Error::missing());
+    }
+    if target_quiz_id.is_none() {
+        target_quiz_id = existing_quiz;
+    }
+
     let source_rows = sqlx::query(
         "SELECT id, filename, mime_type, size_bytes, sha256, source_kind, selection_kind, selection_spec, external_ref,
                 report_calculation_id, report_calculation_version, report_row_count, report_lineage_sha256
@@ -1532,18 +1540,14 @@ async fn process_job_with_worker_connection(
 
         // Follow the same study-then-quiz lock order as visual and author edits.
         let study_lock_query = if store.postgres() {
-            "SELECT id FROM studies WHERE id = $1 FOR UPDATE"
+            "SELECT quiz_id FROM studies WHERE id = $1 FOR UPDATE"
         } else {
-            "SELECT id FROM studies WHERE id = $1"
+            "SELECT quiz_id FROM studies WHERE id = $1"
         };
-        if sqlx::query(study_lock_query)
-            .bind(&job.study_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_none()
-        {
-            return Err(Error::missing());
-        }
+        let locked_study=sqlx::query(study_lock_query).bind(&job.study_id).fetch_optional(&mut *tx).await?.ok_or_else(Error::missing)?;
+        let locked_quiz:String=locked_study.get("quiz_id");
+        let pinned_target=job.quiz_id.as_deref().filter(|id|!id.trim().is_empty());
+        if pinned_target.is_none() && !locked_quiz.is_empty() || pinned_target.is_some_and(|id|id!=locked_quiz){return Err(Error::conflict("quiz_version_changed: Study quiz changed while generation was running"));}
 
         if job.quiz_id.as_deref().is_some_and(|qid| !qid.trim().is_empty()) {
             let target_query = if store.postgres() {
@@ -1557,6 +1561,7 @@ async fn process_job_with_worker_connection(
             .bind(&job.study_id)
             .fetch_optional(&mut *tx)
             .await?;
+            crate::domain::lifecycle::require_draft(store,&mut tx,&quiz_id).await?;
             if target_exists.is_none() {
                 return Err(Error(
                     StatusCode::NOT_FOUND,
@@ -2116,6 +2121,10 @@ pub async fn resume_generation(
     let new_job_id = new_id();
     let ts = now();
     let mut tx = store.db.begin().await?;
+    let existing_quiz =
+        crate::domain::lifecycle::lock_editable_study(store, &mut tx, &prev.study_id, caller)
+            .await?;
+    let resumed_quiz = prev.quiz_id.clone().or(existing_quiz);
     let insert = sqlx::query(
         "INSERT INTO generation_jobs(id, owner_id, study_id, quiz_id, status, language, requested_count, idempotency_key, queue_position, saved_count, queued_at, launch_intent)
          VALUES($1, $2, $3, $4, 'queued', $5, $6, '', $7, $8, $9, $10)",
@@ -2123,7 +2132,7 @@ pub async fn resume_generation(
     .bind(&new_job_id)
     .bind(&caller.user_id)
     .bind(&prev.study_id)
-    .bind(&prev.quiz_id)
+    .bind(&resumed_quiz)
     .bind(&prev.language)
     .bind(prev.requested_count)
     .bind(queue_position)

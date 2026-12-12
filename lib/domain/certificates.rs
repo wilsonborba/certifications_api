@@ -860,7 +860,7 @@ pub async fn issue_or_get_certificate(
 ) -> Result<CertificateRecord> {
     let att = sqlx::query(
         "SELECT a.owner_id, a.quiz_id, a.quiz_version_id, a.status, a.score_correct, a.score_total,
-                q.owner_id AS quiz_owner_id, q.visibility, q.origin, qv.title AS quiz_title
+                q.owner_id AS quiz_owner_id, q.visibility, q.origin, qv.title AS quiz_title, a.answer_knowledge_at_completion, q.legacy_creator_policy
          FROM attempts a
          JOIN quizzes q ON q.id = a.quiz_id
          JOIN quiz_versions qv ON qv.id = a.quiz_version_id
@@ -874,6 +874,29 @@ pub async fn issue_or_get_certificate(
     let owner_id: String = att.get("owner_id");
     require_owner(caller, &owner_id)?;
 
+    // Idempotent: return existing certificate if already issued for this attempt.
+    if let Some(existing) = sqlx::query(
+        "SELECT id, holder_id, quiz_id, attempt_id, verification_code, status, issued_at, revoked_at,
+                holder_name_snapshot, quiz_title_snapshot, score_correct_snapshot, score_total_snapshot,
+                revocation_reason
+         FROM certificates WHERE attempt_id = $1",
+    )
+    .bind(attempt_id)
+    .fetch_optional(&store.db)
+    .await?
+    {
+        return Ok(map_cert_row(&existing));
+    }
+
+    if att
+        .get::<Option<String>, _>("answer_knowledge_at_completion")
+        .as_deref()
+        == Some("known_answers")
+    {
+        return Err(Error::forbidden(
+            "answer_knowledge_practice_only: Answer keys were known before this attempt completed",
+        ));
+    }
     let status: String = att.get("status");
     if status != "completed" {
         return Err(Error::unprocessable(
@@ -888,24 +911,18 @@ pub async fn issue_or_get_certificate(
     }
     let quiz_owner_id: String = att.get("quiz_owner_id");
     let quiz_origin: String = att.get("origin");
-    if quiz_owner_id == caller.user_id && quiz_origin == ORIGIN_CREATOR && !caller.is_admin() {
+    let completion_snapshot: Option<String> = att.get("answer_knowledge_at_completion");
+    let legacy = completion_snapshot
+        .as_deref()
+        .is_none_or(|v| v == "legacy_unknown");
+    let legacy_creator_policy: i64 = att.get("legacy_creator_policy");
+    if quiz_owner_id == caller.user_id
+        && !caller.is_admin()
+        && (legacy_creator_policy != 0 || legacy && quiz_origin == ORIGIN_CREATOR)
+    {
         return Err(Error::forbidden(
             "creator_practice_only: Normal creators can practice their own manual quizzes without a certificate",
         ));
-    }
-
-    // Idempotent: return existing certificate if already issued for this attempt.
-    if let Some(existing) = sqlx::query(
-        "SELECT id, holder_id, quiz_id, attempt_id, verification_code, status, issued_at, revoked_at,
-                holder_name_snapshot, quiz_title_snapshot, score_correct_snapshot, score_total_snapshot,
-                revocation_reason
-         FROM certificates WHERE attempt_id = $1",
-    )
-    .bind(attempt_id)
-    .fetch_optional(&store.db)
-    .await?
-    {
-        return Ok(map_cert_row(&existing));
     }
 
     let holder = sqlx::query("SELECT id, display_name FROM certificate_holders WHERE owner_id = $1")

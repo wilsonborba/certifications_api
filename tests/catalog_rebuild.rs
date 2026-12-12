@@ -66,7 +66,7 @@ async fn seed_quiz(
     .await
     .unwrap();
     if active {
-        sqlx::query("UPDATE quizzes SET active_version_id = $1 WHERE id = $2")
+        sqlx::query("UPDATE quizzes SET active_version_id = $1,lifecycle_status='active',finalized_version_id=$1 WHERE id = $2")
             .bind(&quiz_version_id)
             .bind(quiz_id)
             .execute(&store.db)
