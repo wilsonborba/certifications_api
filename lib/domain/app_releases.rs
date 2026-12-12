@@ -100,8 +100,11 @@ pub async fn checked_stream(store: &Store, release: &Release) -> Result<ByteStre
     let expected_size = release.metadata.size_bytes as u64;
     let expected_hash = release.metadata.sha256.clone();
     Ok(Box::pin(futures_util::stream::try_unfold(
-        (stream, Sha256::new(), 0u64, expected_hash),
-        move |(mut stream, mut hash, mut total, expected_hash)| async move {
+        (stream, Sha256::new(), 0u64, expected_hash, false),
+        move |(mut stream, mut hash, mut total, expected_hash, finished)| async move {
+            if finished {
+                return Ok(None);
+            }
             match stream.next().await {
                 Some(chunk) => {
                     let bytes = chunk?;
@@ -110,7 +113,21 @@ pub async fn checked_stream(store: &Store, release: &Release) -> Result<ByteStre
                         return Err(Error::unavailable());
                     }
                     hash.update(&bytes);
-                    Ok(Some((bytes, (stream, hash, total, expected_hash))))
+                    let finished = total == expected_size;
+                    if finished {
+                        // Hold the terminal chunk until its digest and upstream
+                        // EOF are verified. Content-Length clients may never
+                        // poll the body again after they receive these bytes.
+                        if format!("{:x}", hash.clone().finalize()) != expected_hash
+                            || stream.next().await.is_some()
+                        {
+                            return Err(Error::unavailable());
+                        }
+                    }
+                    Ok(Some((
+                        bytes,
+                        (stream, hash, total, expected_hash, finished),
+                    )))
                 }
                 None => {
                     if total != expected_size || format!("{:x}", hash.finalize()) != expected_hash {
