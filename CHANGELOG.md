@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1] - 2026-12-12
+
+### Source-grounded question visuals
+
+- Prepare bounded, neutral chart/table/relation PNG candidates from verified visible source rows, retaining labels, units, provenance and exact snapshot identity. Preserve text-only questions when no safe useful visual is available.
+- Accept only exact server-offered visual references in the existing Thalis generation turn; model-provided values, styles and external URLs cannot enter question visuals.
+
 ## [2.2.0] - 2026-12-12
 
 ### Quiz lifecycle and eligibility
