@@ -105,6 +105,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Treat missing Couch documents as deleted ([`0ee36d1`](https://github.com/wilsonborba/certifications_api/commit/0ee36d1bb01a6519bf696551b1f28b157dd38858))
 - *(cleanup)* Retain recorded legacy visual assets (#50) ([`3d51194`](https://github.com/wilsonborba/certifications_api/commit/3d5119437b4bc2d36733b6ff2357fa93b72a94be))
 - *(identity)* Name the caller UUID user_uuid_id and refuse it in payloads (#51) ([`4936403`](https://github.com/wilsonborba/certifications_api/commit/493640350be26bc93238549fa0f566b3022529e6))
+- *(delivery)* Verify terminal release bytes before emission (#52) ([`2ed73cf`](https://github.com/wilsonborba/certifications_api/commit/2ed73cf5c229501eeb80f76d39783721e2853e82))
 
 ### 💼 Other Changes
 
@@ -166,6 +167,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(changelog)* Record reviewed visual jobs and prepared source origins ([`571f811`](https://github.com/wilsonborba/certifications_api/commit/571f811a1f21f4aabbc4ca933ed19fa7b69def81))
 - *(changelog)* Preserve the existing introduction ([`bb6b70e`](https://github.com/wilsonborba/certifications_api/commit/bb6b70e509bcd4b5eda088376b4bc1e201768592))
 - *(changelog)* Record canonical visual content changes ([`78e6f48`](https://github.com/wilsonborba/certifications_api/commit/78e6f489edeed7508c5be5b0889abf79c9d1a17e))
+- *(changelog)* Record native download delivery ([`668abc0`](https://github.com/wilsonborba/certifications_api/commit/668abc0c4f3b08cd5f3ad8054b35c4fa58e3fff0))
 
 ### 🎨 Styling
 
