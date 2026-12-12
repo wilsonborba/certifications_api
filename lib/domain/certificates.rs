@@ -896,12 +896,19 @@ pub async fn issue_or_get_certificate(
         .fsm
         .put_bytes(&format!("certificates/{cert_id}.pdf"), &pdf_bytes)
         .await?;
-    let img_ref = store
+    let img_ref = match store
         .fsm
         .put_bytes(&format!("certificates/{cert_id}.svg"), &img_bytes)
-        .await?;
+        .await
+    {
+        Ok(reference) => reference,
+        Err(err) => {
+            crate::domain::cleanup::delete_fsm_or_queue(store, &pdf_ref).await?;
+            return Err(err);
+        }
+    };
 
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO certificates(
             id, holder_id, quiz_id, attempt_id, verification_code, status, issued_at,
             holder_name_snapshot, quiz_title_snapshot, score_correct_snapshot, score_total_snapshot,
@@ -921,7 +928,32 @@ pub async fn issue_or_get_certificate(
     .bind(&pdf_ref)
     .bind(&img_ref)
     .execute(&store.db)
-    .await?;
+    .await;
+
+    if let Err(err) = inserted {
+        // An acknowledgement can fail after commit. Preserve both assets unless
+        // a successful read proves that this certificate was not stored.
+        let receipt =
+            sqlx::query("SELECT pdf_fsm_ref, image_fsm_ref FROM certificates WHERE id=$1")
+                .bind(&cert_id)
+                .fetch_optional(&store.db)
+                .await?;
+        match receipt {
+            Some(row)
+                if row.get::<String, _>("pdf_fsm_ref") == pdf_ref
+                    && row.get::<String, _>("image_fsm_ref") == img_ref => {}
+            Some(_) => return Err(Error::unavailable()),
+            None => {
+                let pdf_cleanup =
+                    crate::domain::cleanup::delete_fsm_or_queue(store, &pdf_ref).await;
+                let img_cleanup =
+                    crate::domain::cleanup::delete_fsm_or_queue(store, &img_ref).await;
+                pdf_cleanup?;
+                img_cleanup?;
+                return Err(err.into());
+            }
+        }
+    }
 
     let row = sqlx::query(
         "SELECT id, holder_id, quiz_id, attempt_id, verification_code, status, issued_at, revoked_at,

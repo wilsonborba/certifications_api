@@ -28,6 +28,8 @@ fn test_settings() -> Settings {
         couch_password: String::new(),
         fsm_url: String::new(),
         fsm_key: String::new(),
+        fsm_app_name: "certifications".into(),
+        annotations_url: String::new(),
         cortex_url: String::new(),
         reports_url: String::new(),
         gateway_url: String::new(),
