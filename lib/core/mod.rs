@@ -1,5 +1,9 @@
 pub mod logs;
 
+// Match the gateway V2 long-turn budget. File/control calls keep their own
+// shorter client deadline; only synchronous Cortex chats use this duration.
+pub const CORTEX_CHAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3000);
+
 use axum::{
     Json,
     http::StatusCode,
