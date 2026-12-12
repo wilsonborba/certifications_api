@@ -715,11 +715,8 @@ async fn provenance_totals_reconcile_correct_wrong_and_unanswered_memberships() 
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        origin_questions["items"][0]["citation_ref"],
-        "MANAGER_PRIVATE_CITATION_REPRODUCED"
-    );
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(origin_questions.to_string().contains("quiz_not_editable"));
 
     let (st, personal) = call(&app, "GET", "/attempts/overview", "learner-mixed", None).await;
     assert_eq!(st, StatusCode::OK);

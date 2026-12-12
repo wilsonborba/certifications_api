@@ -10,6 +10,7 @@ pub mod cleanup;
 pub mod estimates;
 pub mod generations;
 pub mod guardrail;
+pub mod lifecycle;
 pub mod provenance;
 pub mod question_projection;
 pub mod quotas;

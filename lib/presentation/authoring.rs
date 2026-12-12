@@ -31,6 +31,10 @@ pub fn routes() -> Router<App> {
         )
         .route("/studies/{study_id}/questions/reuse", post(reuse_questions))
         .route(
+            "/studies/{study_id}/questions/{question_id}/answer-reveal",
+            post(reveal_answer),
+        )
+        .route(
             "/studies/{study_id}/questions/import",
             post(import_questions),
         )
@@ -80,6 +84,7 @@ async fn list_questions(
             items.into_iter().map(Into::into).collect();
         return Ok(Json(json!({ "items": items })));
     }
+    authoring::require_answer_access(&app.store, &caller, &study_id, &items).await?;
     Ok(Json(json!({ "items": items })))
 }
 
@@ -89,6 +94,8 @@ async fn get_question_for_edit(
     Path((study_id, question_id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let item = authoring::get_study_question_for_edit(&app.store, &caller, &study_id, &question_id)
+        .await?;
+    authoring::require_answer_access(&app.store, &caller, &study_id, std::slice::from_ref(&item))
         .await?;
     Ok(Json(json!(item)))
 }
@@ -221,4 +228,15 @@ async fn legacy_visual_reject(
     Err(Error::unprocessable(
         "deprecated_visual_endpoint: direct visual_spec rendering is obsolete; use 2-stage prepare (/visual_jobs) and upload (/visuals)",
     ))
+}
+
+async fn reveal_answer(
+    State(app): State<App>,
+    SessionUser(caller): SessionUser,
+    Path((study, question)): Path<(String, String)>,
+    Json(input): Json<authoring::RevealAnswerInput>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(
+        authoring::reveal_answer(&app.store, &caller, &study, &question, input).await?
+    )))
 }
