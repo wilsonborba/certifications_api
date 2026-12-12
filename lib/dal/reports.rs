@@ -49,7 +49,6 @@ pub struct CreateRenderJobInput {
     pub height: i64,
     pub scale: i64,
     pub ttl_seconds: Option<i64>,
-    pub originating_scope: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,10 +59,17 @@ pub struct RenderJobDescriptor {
     pub mapping: BTreeMap<String, Vec<String>>,
     pub config: Value,
     pub rows: Vec<Value>,
+    pub fields: Vec<Value>,
     pub width: i64,
     pub height: i64,
     pub scale: i64,
     pub expires_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub enum CreateRenderJobOutcome {
+    Created(RenderJobDescriptor),
+    Limited { retry_after_seconds: u64 },
 }
 
 #[derive(Clone, Debug)]
@@ -187,7 +193,7 @@ pub trait ReportsClient: Send + Sync {
         &'a self,
         _user_id: &'a str,
         _input: &'a CreateRenderJobInput,
-    ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
+    ) -> BoxFuture<'a, Result<CreateRenderJobOutcome>> {
         Box::pin(async { Err(Error::unavailable()) })
     }
 
@@ -273,6 +279,51 @@ impl HttpReports {
             base_url: base.to_string(),
             http,
         })
+    }
+
+    fn render_error(status: StatusCode, reading: bool) -> Error {
+        match status {
+            StatusCode::NOT_FOUND | StatusCode::GONE => Error::missing(),
+            StatusCode::FORBIDDEN if reading => Error::missing(),
+            StatusCode::FORBIDDEN => {
+                Error::forbidden("report_access_denied: The dataset or template is not available")
+            }
+            StatusCode::UNAUTHORIZED => {
+                Error::unauthorized("identity_required: Authentication required")
+            }
+            StatusCode::CONFLICT => {
+                Error::conflict("source_changed: Report data changed; reload the dataset")
+            }
+            StatusCode::BAD_REQUEST => Error::bad("invalid_render_job: Invalid render job request"),
+            StatusCode::UNPROCESSABLE_ENTITY => Error::unprocessable(
+                "invalid_render_job: The selected data or template cannot render",
+            ),
+            StatusCode::PAYLOAD_TOO_LARGE => Error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "render_job_too_large: The selected dataset exceeds the render limit".into(),
+            ),
+            _ => Error::unavailable(),
+        }
+    }
+    async fn read_render_descriptor(
+        mut response: reqwest::Response,
+    ) -> Result<RenderJobDescriptor> {
+        // The owner-render contract bounds the entire descriptor to1MiB.
+        const MAX: usize = 1024 * 1024;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX as u64)
+        {
+            return Err(Error::unavailable());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::unavailable())? {
+            if bytes.len().saturating_add(chunk.len()) > MAX {
+                return Err(Error::unavailable());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| Error::unavailable())
     }
 
     async fn fetch_project_reports(
@@ -662,7 +713,7 @@ impl ReportsClient for HttpReports {
         &'a self,
         user_id: &'a str,
         input: &'a CreateRenderJobInput,
-    ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
+    ) -> BoxFuture<'a, Result<CreateRenderJobOutcome>> {
         Box::pin(async move {
             let response = self
                 .http
@@ -673,18 +724,23 @@ impl ReportsClient for HttpReports {
                 .await
                 .map_err(|_| Error::unavailable())?;
             if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                return Err(Error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "render_job_limit: Discard an owned render job or wait for its expiry".into(),
-                ));
+                let retry_after_seconds = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 900);
+                return Ok(CreateRenderJobOutcome::Limited {
+                    retry_after_seconds,
+                });
             }
             if !response.status().is_success() {
-                return Err(Error::unavailable());
+                return Err(Self::render_error(response.status(), false));
             }
-            response
-                .json::<RenderJobDescriptor>()
-                .await
-                .map_err(|_| Error::unavailable())
+            Ok(CreateRenderJobOutcome::Created(
+                Self::read_render_descriptor(response).await?,
+            ))
         })
     }
     fn get_render_job<'a>(
@@ -708,12 +764,9 @@ impl ReportsClient for HttpReports {
                 .await
                 .map_err(|_| Error::unavailable())?;
             if !response.status().is_success() {
-                return Err(Error::unavailable());
+                return Err(Self::render_error(response.status(), true));
             }
-            response
-                .json::<RenderJobDescriptor>()
-                .await
-                .map_err(|_| Error::unavailable())
+            Self::read_render_descriptor(response).await
         })
     }
     fn delete_render_job<'a>(

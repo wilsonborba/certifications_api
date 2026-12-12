@@ -25,7 +25,7 @@ fn identity(headers: &HeaderMap) -> bool {
     headers.get("x-uuid").is_some_and(|h| h == "owner-one")
 }
 fn descriptor() -> Value {
-    json!({"job_id":"job-one","template_id":"template","template_version":1,"mapping":{},"config":{},"rows":[{"authorized":7}],"width":800,"height":480,"scale":2,"expires_at":certifications_api::core::now()+600})
+    json!({"job_id":"job-one","template_id":"template","template_version":1,"mapping":{},"config":{},"fields":[{"name":"authorized","label":"Authorized","type":"integer","role":"measure","missing_means":"no_data"}],"rows":[{"authorized":7}],"width":800,"height":480,"scale":2,"expires_at":certifications_api::core::now()+600})
 }
 async fn create(
     State(state): State<Fixture>,
@@ -110,9 +110,12 @@ async fn owner_jobs_use_authorized_dataset_rows_and_cleanup_after_revocation_wit
         height: 480,
         scale: 2,
         ttl_seconds: Some(600),
-        originating_scope: Some("certifications:question:q".into()),
     };
-    let job = client.create_render_job("owner-one", &input).await.unwrap();
+    let certifications_api::dal::reports::CreateRenderJobOutcome::Created(job) =
+        client.create_render_job("owner-one", &input).await.unwrap()
+    else {
+        panic!("unexpected rate limit")
+    };
     assert_eq!(job.rows, vec![json!({"authorized":7})]);
     assert_eq!(
         client
@@ -129,14 +132,12 @@ async fn owner_jobs_use_authorized_dataset_rows_and_cleanup_after_revocation_wit
             .is_err()
     );
     state.limited.store(true, Ordering::SeqCst);
-    assert_eq!(
-        client
-            .create_render_job("owner-one", &input)
-            .await
-            .unwrap_err()
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    assert!(matches!(
+        client.create_render_job("owner-one", &input).await.unwrap(),
+        certifications_api::dal::reports::CreateRenderJobOutcome::Limited {
+            retry_after_seconds: 60
+        }
+    ));
     state.limited.store(false, Ordering::SeqCst);
     let mut wrong = input.clone();
     wrong.source.dataset = "unrelated".into();
@@ -155,4 +156,65 @@ async fn owner_jobs_use_authorized_dataset_rows_and_cleanup_after_revocation_wit
         .unwrap();
     assert!(state.removed.load(Ordering::SeqCst));
     task.abort();
+}
+
+#[tokio::test]
+async fn descriptors_reject_oversized_bodies_before_waiting_and_preserve_safe_statuses() {
+    use axum::{
+        body::{Body, Bytes},
+        response::Response,
+    };
+    let app = Router::new().route(
+        "/me/render_jobs/{id}",
+        axum::routing::get(|Path(id): Path<String>| async move {
+            if id == "declared" {
+                return Response::builder()
+                    .header("content-length", "3145728")
+                    .body(Body::from_stream(futures_util::stream::pending::<
+                        std::result::Result<Bytes, std::io::Error>,
+                    >()))
+                    .unwrap();
+            }
+            if id == "chunked" {
+                return Response::builder()
+                    .body(Body::from_stream(futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 3 * 1024 * 1024]))
+                    })))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(id.parse::<u16>().unwrap())
+                .body(Body::from("private upstream detail must not escape"))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = HttpReports::client(&base, reqwest::Client::new());
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client.get_render_job("owner", "declared"),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(client.get_render_job("owner", "chunked").await.is_err());
+    for (upstream, expected) in [
+        (400, 400),
+        (401, 401),
+        (403, 404),
+        (404, 404),
+        (409, 409),
+        (413, 413),
+        (422, 422),
+    ] {
+        let err = client
+            .get_render_job("owner", &upstream.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(err.0.as_u16(), expected);
+        assert!(!err.1.contains("private upstream"));
+    }
+    server.abort();
 }
