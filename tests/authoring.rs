@@ -2130,7 +2130,7 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
 
     // Negative Regression 4: Timestamp-expired draft
     let past_ts = chrono::Utc::now().timestamp() - 1000;
-    sqlx::query("UPDATE studies SET expires_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE studies SET status='draft', expires_at = $1 WHERE id = $2")
         .bind(past_ts)
         .bind(&sid_b)
         .execute(&store.db)
@@ -2253,10 +2253,10 @@ async fn test_visual_replay_scoping_and_draft_expiry_regressions() {
         .fetch_one(&store.db)
         .await
         .unwrap();
-    assert_eq!(status_before, "draft");
+    assert_eq!(status_before, "active");
 
     // Mutate expires_at to past while status is STILL draft
-    sqlx::query("UPDATE studies SET expires_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE studies SET status='draft', expires_at = $1 WHERE id = $2")
         .bind(past_ts)
         .bind(&sid_c)
         .execute(&store.db)
@@ -2506,4 +2506,122 @@ async fn source_recheck_blocks_first_png_persistence_but_keeps_completed_retry_a
     assert_eq!(fsm.put_count(), puts);
     assert_eq!(docs.len(), doc_count);
     server.abort();
+}
+
+#[tokio::test]
+async fn manual_first_is_durable_and_expired_drafts_cannot_be_resurrected() {
+    let (app, store, _) = setup_app().await;
+    let (_, study) = call(
+        &app,
+        "POST",
+        "/studies",
+        "manual-owner",
+        None,
+        Some(json!({"title":"Manual only"})),
+    )
+    .await;
+    let sid = study["id"].as_str().unwrap();
+    let (status, empty) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}/questions"),
+        "manual-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["items"], json!([]));
+    let input = json!({"prompt":"Six sides?","alternatives":[{"id":"a","text":"Hexagon"},{"id":"b","text":"Triangle"}],"correct_id":"a","explanation":"A hexagon has six sides."});
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{sid}/questions"),
+        "manual-owner",
+        None,
+        Some(input.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, saved) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}"),
+        "manual-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(saved["study"]["status"], "active");
+    assert!(saved["study"]["expires_at"].is_null());
+    assert!(!saved["study"]["quiz_id"].as_str().unwrap().is_empty());
+    // Replay the explicit repair over a historical populated draft, preserving discarded work.
+    sqlx::query("UPDATE studies SET status='draft',expires_at=1 WHERE id=$1")
+        .bind(sid)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/022_v2_manual_study_lifecycle.sql"
+    ))
+    .execute(&store.db)
+    .await
+    .unwrap();
+    let (_, recovered) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}"),
+        "manual-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(recovered["study"]["status"], "active");
+    sqlx::query("UPDATE studies SET status='expired',expires_at=1 WHERE id=$1")
+        .bind(sid)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/022_v2_manual_study_lifecycle.sql"
+    ))
+    .execute(&store.db)
+    .await
+    .unwrap();
+    let (status, _) = call(
+        &app,
+        "GET",
+        &format!("/studies/{sid}"),
+        "manual-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+
+    let (_, abandoned) = call(
+        &app,
+        "POST",
+        "/studies",
+        "manual-owner",
+        None,
+        Some(json!({"title":"Abandoned"})),
+    )
+    .await;
+    let other = abandoned["id"].as_str().unwrap();
+    sqlx::query("UPDATE studies SET expires_at=1 WHERE id=$1")
+        .bind(other)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{other}/questions"),
+        "manual-owner",
+        None,
+        Some(input),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
 }
