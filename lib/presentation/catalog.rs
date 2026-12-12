@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 struct PublishBody {
+    expected_quiz_version_id: Option<String>,
     title: Option<String>,
     tags: Option<Vec<String>>,
 }
@@ -117,8 +118,14 @@ async fn publish_quiz(
     let language = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|value| value.to_str().ok());
-    let published = catalog::publish_study_quiz(
-        &app.store, &caller, &study_id, body.title, body.tags, language,
+    let published = catalog::publish_study_quiz_at_version(
+        &app.store,
+        &caller,
+        &study_id,
+        body.title,
+        body.tags,
+        language,
+        body.expected_quiz_version_id.as_deref(),
     )
     .await?;
     Ok(Json(json!(published)))

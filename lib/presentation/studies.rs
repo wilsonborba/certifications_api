@@ -61,6 +61,8 @@ pub fn routes() -> Router<App> {
     Router::new()
         .route("/studies", get(list).post(create))
         .route("/studies/prepared", post(create_prepared))
+        .route("/studies/{study_id}/draft-adoption", post(adopt_draft))
+        .route("/studies/{study_id}/finalization", post(finalize))
         .route(
             "/studies/{study_id}",
             get(detail).patch(update).delete(remove),
@@ -691,4 +693,25 @@ async fn reports_picker(
         .list_readable_reports(&caller.user_id, q.project.as_deref())
         .await?;
     Ok(Json(json!({ "items": items })))
+}
+
+async fn adopt_draft(
+    State(app): State<App>,
+    SessionUser(caller): SessionUser,
+    Path(study): Path<String>,
+    Json(input): Json<crate::domain::lifecycle::VersionDecision>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(
+        crate::domain::lifecycle::decide(&app.store, &caller, &study, input, true).await?
+    )))
+}
+async fn finalize(
+    State(app): State<App>,
+    SessionUser(caller): SessionUser,
+    Path(study): Path<String>,
+    Json(input): Json<crate::domain::lifecycle::VersionDecision>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(
+        crate::domain::lifecycle::decide(&app.store, &caller, &study, input, false).await?
+    )))
 }

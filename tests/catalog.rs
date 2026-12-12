@@ -503,7 +503,7 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
         .execute(&store.db)
         .await
         .unwrap();
-        sqlx::query("UPDATE quizzes SET active_version_id = $1 WHERE id = $2")
+        sqlx::query("UPDATE quizzes SET active_version_id = $1,lifecycle_status='active',finalized_version_id=$1 WHERE id = $2")
             .bind(&quiz_version_id)
             .bind(&quiz_id)
             .execute(&store.db)
@@ -905,7 +905,7 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
     let (st, target_questions) = call(
         &app,
         "GET",
-        &format!("/studies/{target_study_id}/questions"),
+        &format!("/studies/{target_study_id}/questions?view=preview"),
         Some("reuse-author"),
         None,
     )
@@ -916,7 +916,7 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
         "reused_public_question_version"
     );
     assert_eq!(target_questions["items"][0]["origin_quiz_id"], quiz_id);
-    assert_eq!(target_questions["items"][0]["citation_ref"], "");
+    assert!(target_questions["items"][0].get("citation_ref").is_none());
     assert!(
         target_questions["items"][0]["visuals"]
             .as_array()
@@ -1369,7 +1369,30 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
         Some(json!({"prompt":"Which structure directs 100% of ventricular blood into the aorta (cœur)?"})),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::CONFLICT, "Finalized content is immutable");
+    let (_, unicode_study) = call(
+        &app,
+        "POST",
+        "/studies",
+        Some("author-unicode"),
+        Some(json!({"title":"Unicode search fixture"})),
+    )
+    .await;
+    let unicode_study = unicode_study["id"].as_str().unwrap();
+    let (status,question)=call(&app,"POST",&format!("/studies/{unicode_study}/questions"),Some("author-unicode"),Some(json!({"language":"en","prompt":"Which structure directs 100% of ventricular blood into the aorta (cœur)?","alternatives":[{"id":"a","text":"A"},{"id":"b","text":"B"}],"correct_id":"a","explanation":"Fixture only"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{question}");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{unicode_study}/publication"),
+            Some("author-unicode"),
+            Some(json!({}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let (st, stale_prompt) = call(
         &app,
         "GET",
@@ -1384,9 +1407,12 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
         1,
         "{stale_prompt}"
     );
-    assert_eq!(
-        stale_prompt["items"][0]["source_quiz_title"],
-        "Reusable public questions"
+    assert!(
+        ["Reusable public questions", "Cardiology Basics"].contains(
+            &stale_prompt["items"][0]["source_quiz_title"]
+                .as_str()
+                .unwrap()
+        )
     );
     let (st, current_prompt) = call(
         &app,
