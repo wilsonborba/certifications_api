@@ -83,7 +83,7 @@ async def join_waitlist(payload: WaitlistPayload, request: Request) -> dict:
     if registered not in {"true", "false"}:
         raise HTTPException(status_code=400, detail="Invalid waitlist context")
 
-    user_uuid = request.headers.get("x-uuid")
+    user_uuid_id = request.headers.get("x-uuid")
     trusted_email_header = request.headers.get("x-user-email")
     user_email = _normalize_email(trusted_email_header) if trusted_email_header else email
     db = DBAdapter()
@@ -91,14 +91,14 @@ async def join_waitlist(payload: WaitlistPayload, request: Request) -> dict:
 
     try:
         with db.session_scope() as session:
-            # 1. Lazy provisioning of user if user_uuid is provided from Gateway.
+            # 1. Lazy provisioning of user if user_uuid_id is provided from Gateway.
             # The users table upsert must use the trusted X-User-Email header
             # (the authenticated session's email) rather than the request
             # body's payload.email, which the caller fully controls.
-            if user_uuid:
+            if user_uuid_id:
                 user_stmt = (
                     pg_insert(User)
-                    .values(id=user_uuid, email=user_email, created_at=now, updated_at=now)
+                    .values(id=user_uuid_id, email=user_email, created_at=now, updated_at=now)
                     .on_conflict_do_update(
                         index_elements=["id"],
                         set_={"email": user_email, "updated_at": now},
@@ -110,7 +110,7 @@ async def join_waitlist(payload: WaitlistPayload, request: Request) -> dict:
             waitlist_stmt = (
                 pg_insert(PlanWaitlist)
                 .values(
-                    user_id=user_uuid if user_uuid else None,
+                    user_id=user_uuid_id if user_uuid_id else None,
                     email=email,
                     plan=payload.plan,
                     is_registered=(registered == "true"),
@@ -123,7 +123,7 @@ async def join_waitlist(payload: WaitlistPayload, request: Request) -> dict:
                 .on_conflict_do_update(
                     constraint="uq_plan_waitlist_email_plan",
                     set_={
-                        "user_id": user_uuid if user_uuid else PlanWaitlist.user_id,
+                        "user_id": user_uuid_id if user_uuid_id else PlanWaitlist.user_id,
                         "is_registered": (registered == "true"),
                         "ip_address": _request_ip(request),
                         "user_agent": request.headers.get("user-agent"),
