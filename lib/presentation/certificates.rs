@@ -30,7 +30,7 @@ pub fn routes() -> Router<App> {
         .route("/me/identity", get(get_identity).put(put_identity))
         .route(
             "/attempts/{attempt_id}/certificate",
-            post(issue_certificate),
+            get(get_attempt_certificate).post(issue_certificate),
         )
         .route("/certificates/{certificate_code}", get(verify_certificate))
         .route(
@@ -54,6 +54,16 @@ async fn put_identity(
 ) -> Result<Json<Value>> {
     let id = certificates::confirm_my_identity(&app.store, &caller, &body.display_name).await?;
     Ok(Json(json!(id)))
+}
+
+async fn get_attempt_certificate(
+    State(app): State<App>,
+    SessionUser(caller): SessionUser,
+    Path(attempt_id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(
+        certificates::get_attempt_certificate(&app.store, &caller, &attempt_id).await?
+    )))
 }
 
 async fn issue_certificate(
