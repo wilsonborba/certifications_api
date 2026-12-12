@@ -104,6 +104,7 @@ impl CortexClient for DisabledCortex {
 pub struct HttpCortex {
     base_url: String,
     http: reqwest::Client,
+    chat_timeout: std::time::Duration,
 }
 
 impl HttpCortex {
@@ -115,6 +116,7 @@ impl HttpCortex {
         Arc::new(Self {
             base_url: base.to_string(),
             http,
+            chat_timeout: crate::core::CORTEX_CHAT_TIMEOUT,
         })
     }
 }
@@ -136,6 +138,7 @@ impl CortexClient for HttpCortex {
             let resp = self
                 .http
                 .post(format!("{}/chats", self.base_url))
+                .timeout(self.chat_timeout)
                 .header("x-uuid", &req.owner_id)
                 .json(&json!({
                     "app_id": "certifications",
@@ -187,6 +190,7 @@ impl CortexClient for HttpCortex {
             let resp = self
                 .http
                 .post(format!("{}/chats", self.base_url))
+                .timeout(self.chat_timeout)
                 .header("x-uuid", owner_id)
                 .json(&json!({
                     "app_id": "certifications",
@@ -324,4 +328,97 @@ fn correction_prompt(language: &str, questions: &[GeneratedQuestion]) -> String 
     format!(
         "Translate and correct the question text into language {language}, preserving the exact JSON schema and all source_id and citation_ref values. Do not add, remove, or change citations. Return only a JSON array. Input: {questions}"
     )
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::State,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    #[derive(Clone)]
+    struct Fixture {
+        delay: Duration,
+        posts: Arc<AtomicUsize>,
+    }
+    async fn chat(State(state): State<Fixture>) -> Json<Value> {
+        state.posts.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(state.delay).await;
+        Json(json!({"data":{"session_id":"s","output_id":"o","status":"done","text":"[]"}}))
+    }
+    async fn timing(State(state): State<Fixture>) -> Json<Value> {
+        tokio::time::sleep(state.delay).await;
+        Json(json!({"data":[]}))
+    }
+    async fn fixture(
+        chat_timeout: Duration,
+    ) -> (HttpCortex, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let state = Fixture {
+            delay: Duration::from_millis(300),
+            posts: posts.clone(),
+        };
+        let app = Router::new()
+            .route("/chats", post(chat))
+            .route("/telemetry/timing", get(timing))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        (
+            HttpCortex {
+                base_url,
+                http,
+                chat_timeout,
+            },
+            posts,
+            task,
+        )
+    }
+    fn request() -> GenerationRequest {
+        GenerationRequest {
+            owner_id: "owner".into(),
+            language: "en".into(),
+            count: 1,
+            source_ids: Vec::new(),
+            sources: Vec::new(),
+            existing_prompts: Vec::new(),
+        }
+    }
+    #[tokio::test]
+    async fn both_chat_paths_outlive_control_deadline_without_extending_control_requests() {
+        assert_eq!(crate::core::CORTEX_CHAT_TIMEOUT, Duration::from_secs(3000));
+        let (client, posts, task) = fixture(Duration::from_secs(2)).await;
+        assert_eq!(
+            client.generate_questions(&request()).await.unwrap().status,
+            "done"
+        );
+        assert!(
+            client
+                .correct_language("owner", "en", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(client.fetch_timing_averages().await.is_err());
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
+    #[tokio::test]
+    async fn chat_deadlines_remain_bounded_and_never_repeat_an_unknown_post() {
+        let (client, posts, task) = fixture(Duration::from_millis(50)).await;
+        assert!(client.generate_questions(&request()).await.is_err());
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(client.correct_language("owner", "en", &[]).await.is_err());
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
+        task.abort();
+    }
 }
