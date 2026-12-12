@@ -53,11 +53,15 @@ fn parse_search_rebuild_args(args: &[String]) -> anyhow::Result<Option<SearchReb
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["--version"] {
+        println!("certifications-api {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let _ = dotenvy::dotenv();
     let settings = Settings::from_env();
     logs::init(&settings);
     let store = Store::connect(&settings).await?;
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
     if let Some(rebuild) = parse_search_rebuild_args(&args)? {
         let summary = catalog::rebuild_public_question_search_batch(
             &store,

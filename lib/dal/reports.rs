@@ -649,6 +649,9 @@ impl ReportsClient for HttpReports {
         input: &'a CreateRenderJobInput,
     ) -> BoxFuture<'a, Result<RenderJobDescriptor>> {
         Box::pin(async move {
+            if self.service_key.is_empty() {
+                return Err(Error::unavailable());
+            }
             let mut req = self
                 .http
                 .post(format!("{}/render_jobs", self.base_url))
@@ -677,6 +680,9 @@ impl ReportsClient for HttpReports {
         confirmed: bool,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if self.service_key.is_empty() {
+                return Err(Error::unavailable());
+            }
             let mut req = self
                 .http
                 .delete(format!(

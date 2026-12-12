@@ -213,6 +213,8 @@ fn test_settings() -> Settings {
         couch_password: String::new(),
         fsm_url: String::new(),
         fsm_key: String::new(),
+        fsm_app_name: "certifications".into(),
+        annotations_url: String::new(),
         cortex_url: String::new(),
         reports_url: String::new(),
         gateway_url: String::new(),
@@ -273,16 +275,20 @@ async fn publish_question_schema(store: &Store) {
 }
 
 async fn setup_app() -> Router {
+    setup_app_with_store().await.0
+}
+async fn setup_app_with_store() -> (Router, Store, std::sync::Arc<MemoryFsm>) {
     let mut store = Store::fixture().await;
-    store.fsm = MemoryFsm::new();
+    let fsm = MemoryFsm::opaque();
+    store.fsm = fsm.clone();
     publish_question_schema(&store).await;
-
-    presentation::router(App {
-        store,
+    let app = presentation::router(App {
+        store: store.clone(),
         settings: test_settings(),
         quotas: QuotaCache::default(),
         signatures: Default::default(),
-    })
+    });
+    (app, store, fsm)
 }
 
 async fn call_raw(
@@ -379,7 +385,7 @@ async fn call_with_lang(
 
 #[tokio::test]
 async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation() {
-    let app = setup_app().await;
+    let (app, store, fsm) = setup_app_with_store().await;
 
     // Publish a manual quiz by author-1.
     let (_, study) = call(
@@ -523,6 +529,46 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
+    // If the second Media upload fails, compensate the known first opaque ID.
+    let baseline_blobs = fsm.blob_count();
+    fsm.fail_put_at
+        .store(fsm.put_count() + 2, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/attempts/{l_att_id}/certificate"),
+            Some("learner-1"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fsm.blob_count(), baseline_blobs);
+    fsm.fail_put_at
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    // A definite SQL failure compensates both uploaded opaque IDs.
+    sqlx::raw_sql("CREATE TRIGGER reject_certificate BEFORE INSERT ON certificates BEGIN SELECT RAISE(FAIL, 'fixture rejection'); END;").execute(&store.db).await.unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/attempts/{l_att_id}/certificate"),
+            Some("learner-1"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(fsm.blob_count(), baseline_blobs);
+    sqlx::query("DROP TRIGGER reject_certificate")
+        .execute(&store.db)
+        .await
+        .unwrap();
     // Idempotent issuance returns the exact same certificate.
     let (st, cert1) = call(
         &app,
@@ -546,6 +592,25 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cert1["verification_code"], cert2["verification_code"]);
     let code = cert1["verification_code"].as_str().unwrap().to_string();
+    // Compensation and deferred cleanup must preserve stored certificate assets.
+    let (pdf_ref, image_ref): (String, String) = sqlx::query_as(
+        "SELECT pdf_fsm_ref,image_fsm_ref FROM certificates WHERE verification_code=$1",
+    )
+    .bind(&code)
+    .fetch_one(&store.db)
+    .await
+    .unwrap();
+    for reference in [&pdf_ref, &image_ref] {
+        certifications_api::domain::cleanup::delete_fsm_or_queue(&store, reference)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO cleanup_tasks(id,target_kind,target_ref,status,attempts,last_error,created_at,updated_at) VALUES($1,'fsm_blob',$2,'pending',0,'',1,1)").bind(uuid::Uuid::new_v4().to_string()).bind(reference).execute(&store.db).await.unwrap();
+    }
+    certifications_api::domain::cleanup::run_daily_batch(&store, 10)
+        .await
+        .unwrap();
+    assert!(fsm.has_blob(&pdf_ref));
+    assert!(fsm.has_blob(&image_ref));
 
     // Admin updates holder name, but historic certificate snapshot stays "Ana Silva".
     let (st, _) = call(
