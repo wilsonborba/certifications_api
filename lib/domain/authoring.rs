@@ -191,13 +191,23 @@ async fn load_owned_study_quiz(
     caller: &CallerIdentity,
     study_id: &str,
 ) -> Result<(String, Option<String>)> {
-    let row = sqlx::query("SELECT owner_id, quiz_id FROM studies WHERE id = $1")
-        .bind(study_id)
-        .fetch_optional(&store.db)
-        .await?
-        .ok_or_else(Error::missing)?;
+    let row =
+        sqlx::query("SELECT owner_id, quiz_id, status, expires_at FROM studies WHERE id = $1")
+            .bind(study_id)
+            .fetch_optional(&store.db)
+            .await?
+            .ok_or_else(Error::missing)?;
     let owner_id: String = row.get("owner_id");
     require_owner(caller, &owner_id)?;
+    let status: String = row.get("status");
+    let expires_at: Option<i64> = row.get("expires_at");
+    if status == "expired" || (status == "draft" && expires_at.is_some_and(|expiry| now() > expiry))
+    {
+        return Err(Error(
+            axum::http::StatusCode::GONE,
+            "study_expired: Study draft expired".into(),
+        ));
+    }
     let quiz_id: Option<String> = row.get("quiz_id");
     Ok((owner_id, quiz_id.filter(|s| !s.is_empty())))
 }
@@ -511,6 +521,24 @@ async fn write_new_quiz_version_in_tx(
     items: &[QuizQuestionMembership],
     reserved_id: Option<&str>,
 ) -> Result<String> {
+    // First durable membership makes manual/reused work resumable. Never revive an expired draft.
+    if !items.is_empty() {
+        let study_id: Option<String> =
+            sqlx::query_scalar("SELECT study_id FROM quizzes WHERE id=$1")
+                .bind(quiz_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        if let Some(study_id) = study_id {
+            let saved = sqlx::query("UPDATE studies SET status='active', expires_at=NULL, updated_at=$1 WHERE id=$2 AND (status='active' OR (status='draft' AND (expires_at IS NULL OR expires_at >= $1)))")
+                .bind(now()).bind(study_id).execute(&mut **tx).await?;
+            if saved.rows_affected() != 1 {
+                return Err(Error(
+                    axum::http::StatusCode::GONE,
+                    "study_expired: Study draft expired".into(),
+                ));
+            }
+        }
+    }
     let next_ver: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(version_num), 0) + 1 FROM quiz_versions WHERE quiz_id = $1",
     )
