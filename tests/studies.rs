@@ -59,8 +59,8 @@ async fn study_history_is_owner_scoped_stably_paginated_and_filterable() {
         }
     }
     sqlx::query(
-        "INSERT INTO quizzes(id, owner_id, study_id, visibility, active_version_id, created_at, updated_at)
-         VALUES('quiz-1', 'u1', 'mine-00', 'private', 'version-1', 1, 1)",
+        "INSERT INTO quizzes(id, owner_id, study_id, visibility, lifecycle_status, active_version_id, created_at, updated_at)
+         VALUES('quiz-1', 'u1', 'mine-00', 'private', 'active', 'version-1', 1, 1)",
     )
     .execute(&store.db)
     .await
@@ -2244,4 +2244,171 @@ async fn prepared_study_preserves_external_ref_and_rejects_oversized() {
     .await;
     assert_eq!(st_err, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(body["error"].as_str().unwrap().contains("invalid_source"));
+}
+
+#[tokio::test]
+async fn studies_status_filter_matches_quiz_lifecycle_and_returns_batched_card_stats() {
+    let mut store = Store::fixture().await;
+    store.fsm = MemoryFsm::new();
+
+    // 1. Pre-generation study draft (s.status = 'draft', no quiz yet) with 1 ready + 1 deleted source.
+    // 2. Study with a Draft quiz (s.status = 'active', q.lifecycle_status = 'draft') with 2 ready sources,
+    //    2 AI questions + 1 creator question, 0 attempts.
+    // 3. Study with a Finalized Active quiz (s.status = 'active', q.lifecycle_status = 'active') with
+    //    1 ready source, 1 AI question + 2 creator questions, 2 caller attempts + 1 other-user attempt.
+    let ts = certifications_api::core::now();
+    sqlx::query(
+        "INSERT INTO schema_versions(schema_name, version, status, description, created_at, published_at)
+         VALUES('question-v2', 2, 'published', 'test', 1, 1)",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO studies(id, owner_id, title, description, source_origin, status, quiz_id, expires_at, created_at, updated_at)
+         VALUES
+           ('st-pre-draft', 'u-stats', 'Pre-gen draft', '', 'direct', 'draft', '', $1, 100, 100),
+           ('st-quiz-draft', 'u-stats', 'Quiz draft study', '', 'direct', 'active', 'qz-draft', NULL, 200, 200),
+           ('st-quiz-active', 'u-stats', 'Finalized active study', '', 'direct', 'active', 'qz-active', NULL, 300, 300)",
+    )
+    .bind(ts + 3600)
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO sources(id, owner_id, study_id, filename, mime_type, size_bytes, status, created_at, updated_at)
+         VALUES
+           ('src-pre-1', 'u-stats', 'st-pre-draft', 'a.txt', 'text/plain', 10, 'ready', 1, 1),
+           ('src-pre-del', 'u-stats', 'st-pre-draft', 'b.txt', 'text/plain', 10, 'deleted', 1, 1),
+           ('src-qd-1', 'u-stats', 'st-quiz-draft', 'c.csv', 'text/csv', 20, 'ready', 1, 1),
+           ('src-qd-2', 'u-stats', 'st-quiz-draft', 'd.md', 'text/markdown', 30, 'ready', 1, 1),
+           ('src-qd-fail', 'u-stats', 'st-quiz-draft', 'e.txt', 'text/plain', 10, 'failed', 1, 1),
+           ('src-qa-1', 'u-stats', 'st-quiz-active', 'f.pdf', 'application/pdf', 40, 'ready', 1, 1)",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO quizzes(id, owner_id, study_id, visibility, origin, lifecycle_status, active_version_id, created_at, updated_at)
+         VALUES
+           ('qz-draft', 'u-stats', 'st-quiz-draft', 'private', 'generated_with_cortex', 'draft', 'qv-draft-1', 200, 200),
+           ('qz-active', 'u-stats', 'st-quiz-active', 'public', 'generated_with_cortex', 'active', 'qv-active-1', 300, 300)",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO quiz_versions(id, quiz_id, version_num, title, created_at)
+         VALUES
+           ('qv-draft-1', 'qz-draft', 1, 'Draft Quiz v1', 200),
+           ('qv-active-1', 'qz-active', 1, 'Active Quiz v1', 300)",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO questions(id, owner_id, origin, created_at)
+         VALUES
+           ('q-ai-1', 'u-stats', 'generated_with_cortex', 1),
+           ('q-ai-2', 'u-stats', 'generated_with_cortex', 2),
+           ('q-cr-1', 'u-stats', 'supplied_by_creator', 3),
+           ('q-ai-3', 'u-stats', 'generated_with_cortex', 4),
+           ('q-cr-2', 'u-stats', 'supplied_by_creator', 5),
+           ('q-cr-3', 'u-stats', 'supplied_by_creator', 6)",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO question_versions(id, question_id, version_num, language, schema_name, schema_version, couch_doc_id, created_at)
+         VALUES
+           ('qver-1', 'q-ai-1', 1, 'en', 'question-v2', 2, 'doc-1', 1),
+           ('qver-2', 'q-ai-2', 1, 'en', 'question-v2', 2, 'doc-2', 2),
+           ('qver-3', 'q-cr-1', 1, 'en', 'question-v2', 2, 'doc-3', 3),
+           ('qver-4', 'q-ai-3', 1, 'en', 'question-v2', 2, 'doc-4', 4),
+           ('qver-5', 'q-cr-2', 1, 'en', 'question-v2', 2, 'doc-5', 5),
+           ('qver-6', 'q-cr-3', 1, 'en', 'question-v2', 2, 'doc-6', 6)",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO quiz_version_questions(quiz_version_id, position, question_version_id, source_scope)
+         VALUES
+           ('qv-draft-1', 0, 'qver-1', 'generated_from_current_selected_sources'),
+           ('qv-draft-1', 1, 'qver-2', 'generated_from_current_selected_sources'),
+           ('qv-draft-1', 2, 'qver-3', 'unclassified'),
+           ('qv-active-1', 0, 'qver-4', 'generated_from_current_selected_sources'),
+           ('qv-active-1', 1, 'qver-5', 'unclassified'),
+           ('qv-active-1', 2, 'qver-6', 'reused_public_question_version')",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO attempts(id, owner_id, quiz_id, quiz_version_id, status, score_correct, score_total, started_at)
+         VALUES
+           ('att-1', 'u-stats', 'qz-active', 'qv-active-1', 'completed', 2, 3, 310),
+           ('att-2', 'u-stats', 'qz-active', 'qv-active-1', 'in_progress', 0, 3, 320),
+           ('att-other', 'other-user', 'qz-active', 'qv-active-1', 'completed', 3, 3, 330)",
+    )
+    .execute(&store.db)
+    .await
+    .unwrap();
+
+    let app = presentation::router(App {
+        store,
+        settings: test_settings(),
+        quotas: QuotaCache::default(),
+        signatures: Default::default(),
+    });
+
+    // ?status=draft returns BOTH pre-gen study draft AND active study whose quiz is in draft.
+    let (st, drafts) = call(&app, "GET", "/studies?status=draft", Some("u-stats"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(drafts["total"], 2);
+    let draft_items = drafts["items"].as_array().unwrap();
+    assert_eq!(draft_items.len(), 2);
+    assert_eq!(draft_items[0]["id"], "st-quiz-draft");
+    assert_eq!(draft_items[0]["source_count"], 2);
+    assert_eq!(draft_items[0]["question_count"], 3);
+    assert_eq!(draft_items[0]["ai_question_count"], 2);
+    assert_eq!(draft_items[0]["creator_question_count"], 1);
+    assert_eq!(draft_items[0]["attempt_count"], 0);
+    assert_eq!(draft_items[1]["id"], "st-pre-draft");
+    assert_eq!(draft_items[1]["source_count"], 1);
+    assert_eq!(draft_items[1]["question_count"], 0);
+    assert_eq!(draft_items[1]["ai_question_count"], 0);
+    assert_eq!(draft_items[1]["creator_question_count"], 0);
+    assert_eq!(draft_items[1]["attempt_count"], 0);
+
+    // ?status=active returns ONLY the study with a finalized active quiz.
+    let (st, actives) = call(&app, "GET", "/studies?status=active", Some("u-stats"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(actives["total"], 1);
+    let active_items = actives["items"].as_array().unwrap();
+    assert_eq!(active_items.len(), 1);
+    assert_eq!(active_items[0]["id"], "st-quiz-active");
+    assert_eq!(active_items[0]["source_count"], 1);
+    assert_eq!(active_items[0]["question_count"], 3);
+    assert_eq!(active_items[0]["ai_question_count"], 1);
+    assert_eq!(active_items[0]["creator_question_count"], 2);
+    assert_eq!(active_items[0]["attempt_count"], 2);
+
+    // GET /studies/{id} also populates all 5 stats cleanly.
+    let (st, detail) = call(&app, "GET", "/studies/st-quiz-active", Some("u-stats"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["study"]["source_count"], 1);
+    assert_eq!(detail["study"]["question_count"], 3);
+    assert_eq!(detail["study"]["ai_question_count"], 1);
+    assert_eq!(detail["study"]["creator_question_count"], 2);
+    assert_eq!(detail["study"]["attempt_count"], 2);
 }
