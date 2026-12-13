@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.2] - 2026-12-13
+
+### Studies filtering and summary card counts
+
+- Fix `GET /studies` `status` filtering so `?status=draft` matches pre-generation study drafts (`studies.status = 'draft'`) and studies with a draft quiz (`quizzes.lifecycle_status = 'draft'`), and `?status=active` matches only studies whose quiz is finalized (`quizzes.lifecycle_status = 'active'`).
+- Add additive batched card count fields to `StudySummary` (`source_count`, `question_count`, `ai_question_count`, `creator_question_count`, `attempt_count`) populated via grouped queries on `GET /studies` and `GET /studies/{id}` without N+1 queries.
+
 ## [2.3.1] - 2026-12-13
 
 ### Cortex `visual_spec` grounding and fallback reliability
