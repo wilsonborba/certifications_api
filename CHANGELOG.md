@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-13
+
+### Model-selected deterministic question visuals
+
+- Add numbered migration `027_v2_question_visual_specs.sql` (`question_version_visual_specs`) to store immutable, deterministic `reports_view` `visual_spec` JSON alongside question versions while keeping existing PNG `visuals` readable for older quizzes.
+- Offer Cortex the curated `reports_view` visual allowlist (`bar`, `hbar`, `groupedBar`, `stackedBar`, `line`, `area`, `donut`, `table`, `layeredDag`, `flowchart`) with strict source-grounding and answer-neutrality rules, and enforce `visual_spec` invariance across language correction.
+- Validate and normalize model-supplied `visual_spec` payloads deterministically (bounds, finiteness, URL rejection, answer-key leak rejection, 16 KiB size cap, and numeric grounding against local text, CSV, Markdown, and report sources), degrading invalid specs to text-only questions without failing the generation job.
+- Harden structured table parsing for Markdown tables preceded by prose lines and formatted numbers (`$120,000`, `R$ 5,400.50`, `98.5%`, `1,234`).
+- Expose optional `visual_spec` on `AuthorQuestionPreview`, `AuthorQuestion`, `TakingQuestion`, and `ReviewedQuestion`, and carry `visual_spec` across edited question versions.
+
+### Authoring, catalog, and attempts
+
+- Reject `POST /studies/{id}/questions/{qid}/answer-reveal` on reused public question versions (`reused_public_question_version`) with `409 Conflict` (`reused_question_immutable`) before recording any answer knowledge.
+- Add `total` to `PublicQuestionPage` (`GET /catalog/questions`) for matching eligible public question versions across active search, language, and origin filters.
+- Localize `AttemptView.monitoring_notice` for `en`, `pt`, and `th` from `?lang=` or `Accept-Language` with fallback to `en`.
+
 ## [2.2.1] - 2026-12-13
 
 ### Source-grounded question visuals
