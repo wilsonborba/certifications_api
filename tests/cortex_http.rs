@@ -122,6 +122,24 @@ async fn uploads_selected_bytes_then_uses_the_exact_temporary_sync_chat_contract
             .contains("cert-visual-v1:offered")
     );
     assert!(chat["text"].as_str().unwrap().contains("visual_refs"));
+    assert!(chat["text"].as_str().unwrap().contains("visual_spec"));
+    for visual_type in [
+        "bar",
+        "hbar",
+        "groupedBar",
+        "stackedBar",
+        "line",
+        "area",
+        "donut",
+        "table",
+        "layeredDag",
+        "flowchart",
+    ] {
+        assert!(
+            chat["text"].as_str().unwrap().contains(visual_type),
+            "generation prompt missing visual type {visual_type}"
+        );
+    }
     server.abort();
 }
 
@@ -137,6 +155,7 @@ async fn language_correction_pins_the_existing_t0_model() {
     let client = HttpCortex::client(&format!("http://{address}"), reqwest::Client::new());
     let question = GeneratedQuestion {
         visual_refs: Vec::new(),
+        visual_spec: None,
         prompt: "Question?".into(),
         alternatives: vec![GeneratedAlternative {
             id: "a".into(),

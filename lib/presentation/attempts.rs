@@ -9,7 +9,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     routing::{get, post, put},
 };
 use serde::Deserialize;
@@ -56,12 +56,34 @@ pub fn routes() -> Router<App> {
         )
 }
 
+#[derive(Deserialize, Default)]
+struct AttemptLanguageQuery {
+    lang: Option<String>,
+}
+
+fn requested_language<'a>(query_lang: Option<&'a str>, headers: &'a HeaderMap) -> Option<&'a str> {
+    query_lang
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(header::ACCEPT_LANGUAGE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
 async fn start_attempt(
     State(app): State<App>,
     SessionUser(caller): SessionUser,
     Path(quiz_id): Path<String>,
+    Query(q): Query<AttemptLanguageQuery>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let view = attempts::start_attempt(&app.store, &caller, &quiz_id).await?;
+    let language = requested_language(q.lang.as_deref(), &headers);
+    let view =
+        attempts::start_attempt_with_language(&app.store, &caller, &quiz_id, language).await?;
     Ok((StatusCode::CREATED, Json(json!(view))))
 }
 
@@ -100,8 +122,12 @@ async fn get_attempt(
     State(app): State<App>,
     SessionUser(caller): SessionUser,
     Path(attempt_id): Path<String>,
+    Query(q): Query<AttemptLanguageQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>> {
-    let view = attempts::get_attempt(&app.store, &caller, &attempt_id).await?;
+    let language = requested_language(q.lang.as_deref(), &headers);
+    let view =
+        attempts::get_attempt_with_language(&app.store, &caller, &attempt_id, language).await?;
     Ok(Json(json!(view)))
 }
 
