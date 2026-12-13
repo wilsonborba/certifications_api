@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.3] - 2026-12-13
+
+### Repository structure and asset layout
+
+- Remove the tracked scratch dump `CONTEXT_CLAUDE_08_30.txt` from the repository.
+- Move certificate logo and font files from root `assets/` into `lib/presentation/assets/`, and update embedded `include_bytes!` paths in `lib/domain/certificates.rs` and `lib/domain/generation_visuals/raster.rs`.
+- Update `scripts/install_service.sh` source fingerprinting to rely on `lib` (which covers `lib/presentation/assets/`) and update `tests/install_service_dry_run.sh` asset fixture paths accordingly.
+
 ## [2.3.2] - 2026-12-13
 
 ### Studies filtering and summary card counts
