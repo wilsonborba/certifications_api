@@ -279,6 +279,7 @@ pub struct CatalogQuestionQuery {
 #[derive(Clone, Debug, Serialize)]
 pub struct PublicQuestionPage {
     pub items: Vec<CatalogQuestionPreview>,
+    pub total: i64,
     pub limit: i64,
     pub offset: i64,
     pub has_more: bool,
@@ -1470,25 +1471,11 @@ pub async fn rebuild_public_question_search_batch(
     Ok(summary)
 }
 
-pub async fn list_catalog_questions(
-    store: &Store,
-    query: CatalogQuestionQuery,
-) -> Result<PublicQuestionPage> {
-    let q_filter = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let escaped = normalize_public_search_text(s)
-                .replace('!', "!!")
-                .replace('%', "!%")
-                .replace('_', "!_");
-            format!("%{escaped}%")
-        });
-    let limit = query.limit.unwrap_or(20).clamp(1, 50) as usize;
-    let offset = query.offset.unwrap_or(0).max(0) as usize;
-    let semantic = crate::domain::semantic_search::ranked_versions(store, &query).await;
+fn build_catalog_questions_cte(
+    q_filter: Option<&str>,
+    semantic: &[String],
+    query: &CatalogQuestionQuery,
+) -> AnyQuery {
     let mut sql = AnyQuery::new(
         "WITH scoped_origins AS (
            SELECT q.id AS source_quiz_id, q.active_version_id AS source_quiz_version_id,
@@ -1496,17 +1483,17 @@ pub async fn list_catalog_questions(
                   qquestion.question_id, qquestion.language, qquestion.couch_doc_id,
                   qquestion.created_at AS question_created_at, question.origin AS question_origin, ",
     );
-    if let Some(ref q) = q_filter {
+    if let Some(q) = q_filter {
         sql.push(
             "CASE WHEN EXISTS (SELECT 1 FROM public_question_search pqs
           WHERE pqs.question_version_id=qquestion.id AND pqs.quiz_id=q.id
             AND (pqs.normalized_prompt LIKE ",
         );
-        sql.push_bind_text(q.clone());
+        sql.push_bind_text(q);
         sql.push(" ESCAPE '!' OR pqs.normalized_title LIKE ");
-        sql.push_bind_text(q.clone());
+        sql.push_bind_text(q);
         sql.push(" ESCAPE '!' OR pqs.normalized_tags LIKE ");
-        sql.push_bind_text(q.clone());
+        sql.push_bind_text(q);
         sql.push(" ESCAPE '!')) THEN 1 ELSE 0 END");
     } else {
         sql.push("1");
@@ -1553,7 +1540,37 @@ pub async fn list_catalog_questions(
            SELECT *, ROW_NUMBER() OVER (PARTITION BY question_version_id
                 ORDER BY lexical_match DESC, semantic_rank, question_created_at DESC, source_quiz_id) AS origin_rank
            FROM scoped_origins WHERE lexical_match=1 OR semantic_rank<100000
-         ) SELECT source_quiz_id, source_quiz_version_id, source_quiz_title,
+         )",
+    );
+    sql
+}
+
+pub async fn list_catalog_questions(
+    store: &Store,
+    query: CatalogQuestionQuery,
+) -> Result<PublicQuestionPage> {
+    let q_filter = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let escaped = normalize_public_search_text(s)
+                .replace('!', "!!")
+                .replace('%', "!%")
+                .replace('_', "!_");
+            format!("%{escaped}%")
+        });
+    let limit = query.limit.unwrap_or(20).clamp(1, 50) as usize;
+    let offset = query.offset.unwrap_or(0).max(0) as usize;
+    let semantic = crate::domain::semantic_search::ranked_versions(store, &query).await;
+    let mut count_sql = build_catalog_questions_cte(q_filter.as_deref(), &semantic, &query);
+    count_sql.push(" SELECT COUNT(*) FROM matching_origins WHERE origin_rank=1");
+    let raw_total: i64 = count_sql.query().fetch_one(&store.db).await?.try_get(0)?;
+
+    let mut sql = build_catalog_questions_cte(q_filter.as_deref(), &semantic, &query);
+    sql.push(
+        " SELECT source_quiz_id, source_quiz_version_id, source_quiz_title,
                   question_version_id,question_id,language,couch_doc_id,question_origin
            FROM matching_origins WHERE origin_rank=1
            ORDER BY lexical_match DESC,semantic_rank,question_created_at DESC,question_version_id ASC LIMIT ",
@@ -1632,12 +1649,15 @@ pub async fn list_catalog_questions(
             .collect::<HashSet<_>>();
         items = items
             .into_iter()
-            .zip(scopes)
+            .zip(scopes.iter().cloned())
             .filter_map(|(item, scope)| allowed.contains(&scope).then_some(item))
             .collect();
     }
+    let dropped = scopes.len().saturating_sub(items.len()) as i64;
+    let total = (raw_total - dropped).max(items.len() as i64);
     Ok(PublicQuestionPage {
         items,
+        total,
         limit: limit as i64,
         offset: offset as i64,
         has_more,

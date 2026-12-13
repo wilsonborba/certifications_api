@@ -85,6 +85,8 @@ pub struct TakingQuestion {
     pub alternatives: Value,
     pub selected_option_id: Option<String>,
     pub visuals: Vec<AttemptVisualReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_spec: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -207,6 +209,8 @@ pub struct ReviewedQuestion {
     pub explanation: String,
     pub citation_ref: String,
     pub visuals: Vec<AttemptVisualReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_spec: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -289,11 +293,12 @@ async fn load_taking_questions(
 ) -> Result<Vec<TakingQuestion>> {
     let rows = sqlx::query(
         "SELECT qu.id AS question_id, qver.id AS qv_id, qver.language, qu.origin, qver.couch_doc_id, qver.schema_name, qver.schema_version,
-                aa.selected_option_id
+                aa.selected_option_id, qvs.visual_spec_json
          FROM quiz_version_questions qvq
          JOIN question_versions qver ON qver.id = qvq.question_version_id
          JOIN questions qu ON qu.id = qver.question_id
          LEFT JOIN attempt_answers aa ON aa.attempt_id = $1 AND aa.question_version_id = qver.id
+         LEFT JOIN question_version_visual_specs qvs ON qvs.question_version_id = qver.id
          WHERE qvq.quiz_version_id = $2
          ORDER BY qvq.position",
     )
@@ -315,6 +320,9 @@ async fn load_taking_questions(
             r.get("schema_version"),
         )
         .await?;
+        let visual_spec_raw: Option<String> = r.try_get("visual_spec_json").ok().flatten();
+        let visual_spec =
+            crate::domain::generation_visuals::parse_stored_visual_spec(visual_spec_raw)?;
         // Taking API NEVER returns correct_id or explanation before submission.
         out.push(TakingQuestion {
             question_id,
@@ -325,15 +333,67 @@ async fn load_taking_questions(
             alternatives: crate::domain::question_projection::alternatives(&doc["alternatives"]),
             selected_option_id: r.try_get("selected_option_id").ok(),
             visuals,
+            visual_spec,
         });
     }
     Ok(out)
+}
+
+pub fn resolve_monitoring_notice(language: Option<&str>) -> &'static str {
+    let mut ranked: Vec<(f32, usize, String)> = Vec::new();
+    if let Some(raw) = language {
+        for (idx, item) in raw.split(',').enumerate() {
+            let mut parts = item.split(';');
+            let tag = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            if tag.is_empty() {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            for param in parts {
+                if let Some(val) = param.trim().strip_prefix("q=")
+                    && let Ok(parsed) = val.trim().parse::<f32>()
+                    && parsed.is_finite()
+                {
+                    q = parsed.clamp(0.0, 1.0);
+                }
+            }
+            if q > 0.0 {
+                ranked.push((q, idx, tag));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for (_, _, tag) in ranked {
+        if tag.starts_with("th") {
+            return "ระบบจะบันทึกเหตุการณ์โฟกัสและการมองเห็นของเบราว์เซอร์ระหว่างทำแบบทดสอบโดยไม่มีการตัดสินทุจริตอัตโนมัติ";
+        }
+        if tag.starts_with("pt") {
+            return "Eventos observáveis de foco e visibilidade do navegador são registrados durante tentativas ativas, sem veredictos automáticos de fraude.";
+        }
+        if tag.starts_with("en") {
+            return "Observable browser focus and visibility events are recorded during active attempts without automated cheating verdicts.";
+        }
+    }
+    "Observable browser focus and visibility events are recorded during active attempts without automated cheating verdicts."
 }
 
 pub async fn start_attempt(
     store: &Store,
     caller: &CallerIdentity,
     quiz_id: &str,
+) -> Result<AttemptView> {
+    start_attempt_with_language(store, caller, quiz_id, None).await
+}
+
+pub async fn start_attempt_with_language(
+    store: &Store,
+    caller: &CallerIdentity,
+    quiz_id: &str,
+    language: Option<&str>,
 ) -> Result<AttemptView> {
     let mut tx = store.db.begin().await?;
     let row = crate::domain::lifecycle::lock_quiz(store, &mut tx, quiz_id).await?;
@@ -398,13 +458,22 @@ pub async fn start_attempt(
     .await?;
     tx.commit().await?;
 
-    get_attempt(store, caller, &attempt_id).await
+    get_attempt_with_language(store, caller, &attempt_id, language).await
 }
 
 pub async fn get_attempt(
     store: &Store,
     caller: &CallerIdentity,
     attempt_id: &str,
+) -> Result<AttemptView> {
+    get_attempt_with_language(store, caller, attempt_id, None).await
+}
+
+pub async fn get_attempt_with_language(
+    store: &Store,
+    caller: &CallerIdentity,
+    attempt_id: &str,
+    language: Option<&str>,
 ) -> Result<AttemptView> {
     let row = sqlx::query(
         "SELECT id, owner_id, quiz_id, quiz_version_id, status, started_at, completed_at
@@ -426,7 +495,7 @@ pub async fn get_attempt(
         status: row.get("status"),
         started_at: row.get("started_at"),
         completed_at: row.try_get("completed_at").ok(),
-        monitoring_notice: "Observable browser focus and visibility events are recorded during active attempts without automated cheating verdicts.".into(),
+        monitoring_notice: resolve_monitoring_notice(language).into(),
         questions,
     })
 }
@@ -1029,11 +1098,12 @@ pub async fn get_results(
     let q_rows = sqlx::query(
         "SELECT qu.id AS question_id, qver.id AS qv_id, qver.language, qu.origin, qver.couch_doc_id, qver.schema_name, qver.schema_version,
                 qvq.source_scope,
-                aa.selected_option_id, aa.is_correct
+                aa.selected_option_id, aa.is_correct, qvs.visual_spec_json
          FROM quiz_version_questions qvq
          JOIN question_versions qver ON qver.id = qvq.question_version_id
          JOIN questions qu ON qu.id = qver.question_id
          LEFT JOIN attempt_answers aa ON aa.attempt_id = $1 AND aa.question_version_id = qver.id
+         LEFT JOIN question_version_visual_specs qvs ON qvs.question_version_id = qver.id
          WHERE qvq.quiz_version_id = $2
          ORDER BY qvq.position",
     )
@@ -1063,6 +1133,9 @@ pub async fn get_results(
             r.get("schema_version"),
         )
         .await?;
+        let visual_spec_raw: Option<String> = r.try_get("visual_spec_json").ok().flatten();
+        let visual_spec =
+            crate::domain::generation_visuals::parse_stored_visual_spec(visual_spec_raw)?;
         let correct_id = doc["correct_id"].as_str().unwrap_or("").to_string();
         let is_correct = selected.as_deref() == Some(correct_id.as_str());
 
@@ -1095,6 +1168,7 @@ pub async fn get_results(
                 doc["citation_ref"].as_str().unwrap_or("").to_string()
             },
             visuals,
+            visual_spec,
         });
     }
 

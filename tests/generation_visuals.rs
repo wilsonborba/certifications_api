@@ -216,3 +216,240 @@ fn revenue_cost_and_mixed_units_use_faithful_table_without_invented_aggregation(
     inspect_png(&offered[0].png);
     export("revenue-cost-table", &offered[0].png);
 }
+
+#[test]
+fn markdown_table_after_prose_and_formatted_numbers_parse_cleanly() {
+    let md = "# Quarterly Performance\n\nSummary metrics from the quarterly review:\n\n| Region | Revenue | Accuracy | Users |\n| --- | ---: | ---: | ---: |\n| North | $120,000 | 98.5% | 1,234 |\n| South | R$ 5,400.50 | 91.2% | 567 |\n\nNotes: values are verified.\n";
+    let source = GroundedSource::from_table_text("md-prose", md.as_bytes()).unwrap();
+    assert_eq!(source.fields.len(), 4);
+    assert_eq!(source.rows.len(), 2);
+    assert_eq!(source.rows[0]["Region"], "North");
+    assert_eq!(source.rows[0]["Revenue"], 120000.0);
+    assert_eq!(source.rows[0]["Accuracy"], 98.5);
+    assert_eq!(source.rows[0]["Users"], 1234.0);
+    assert_eq!(source.rows[1]["Revenue"], 5400.5);
+    assert_eq!(visuals::parse_formatted_number("$120,000"), Some(120000.0));
+    assert_eq!(
+        visuals::parse_formatted_number("R$ 5,400.50"),
+        Some(5400.5)
+    );
+    assert_eq!(visuals::parse_formatted_number("98.5%"), Some(98.5));
+    assert_eq!(visuals::parse_formatted_number("1,234"), Some(1234.0));
+    assert_eq!(visuals::parse_formatted_number("2026-01-01"), None);
+    assert_eq!(visuals::parse_formatted_number("v2.3.0"), None);
+}
+
+#[test]
+fn visual_spec_validator_accepts_grounded_charts_tables_and_diagrams() {
+    let prose = "Report metrics: Alpha revenue $120,000 (98.5% precision, 1,234 cases), Beta revenue R$ 5,400.50 (91.2% precision, 567 cases).";
+
+    let hbar = json!({
+        "visual": "hbar",
+        "title": "Revenue by model",
+        "fields": [
+            {"name": "model", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "revenue", "label": "Revenue", "type": "float", "role": "measure", "unit": "USD"}
+        ],
+        "rows": [
+            {"model": "Alpha", "revenue": "$120,000"},
+            {"model": "Beta", "revenue": "R$ 5,400.50"}
+        ],
+        "mapping": {"category": ["model"], "value": ["revenue"]}
+    });
+    let normalized = visuals::validate_and_normalize_visual_spec(&hbar, Some(prose)).unwrap();
+    assert_eq!(normalized["visual"], "hbar");
+    assert_eq!(normalized["rows"][0]["revenue"], 120000.0);
+    assert_eq!(normalized["rows"][1]["revenue"], 5400.5);
+
+    let table = json!({
+        "visual": "table",
+        "title": "Precision comparison",
+        "fields": [
+            {"name": "model", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "precision", "label": "Precision", "type": "float", "role": "measure"},
+            {"name": "cases", "label": "Cases", "type": "integer", "role": "measure"}
+        ],
+        "rows": [
+            {"model": "Alpha", "precision": 0.985, "cases": "1,234"},
+            {"model": "Beta", "precision": "91.2%", "cases": 567}
+        ],
+        "mapping": {"columns": ["model", "precision", "cases"]}
+    });
+    let normalized_table =
+        visuals::validate_and_normalize_visual_spec(&table, Some(prose)).unwrap();
+    assert_eq!(normalized_table["rows"][0]["cases"], 1234);
+    assert_eq!(normalized_table["rows"][0]["precision"], 0.985);
+    assert_eq!(normalized_table["rows"][1]["precision"], 91.2);
+
+    let line = json!({
+        "visual": "line",
+        "title": "Monthly throughput",
+        "fields": [
+            {"name": "month", "label": "Month", "type": "date", "role": "dimension"},
+            {"name": "count", "label": "Count", "type": "integer", "role": "measure"}
+        ],
+        "rows": [
+            {"month": "2026-01-01", "count": 1234},
+            {"month": "2026-02-01", "count": 567}
+        ],
+        "mapping": {"x": ["month"], "values": ["count"]}
+    });
+    assert!(visuals::validate_and_normalize_visual_spec(&line, Some(prose)).is_ok());
+
+    let donut = json!({
+        "visual": "donut",
+        "title": "Case distribution",
+        "fields": [
+            {"name": "model", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "cases", "label": "Cases", "type": "integer", "role": "measure"}
+        ],
+        "rows": [
+            {"model": "Alpha", "cases": 1234},
+            {"model": "Beta", "cases": 567}
+        ],
+        "mapping": {"category": ["model"], "value": ["cases"]}
+    });
+    assert!(visuals::validate_and_normalize_visual_spec(&donut, Some(prose)).is_ok());
+
+    let dag = json!({
+        "visual": "layeredDag",
+        "title": "Processing pipeline",
+        "fields": [
+            {"name": "src", "label": "From", "type": "string", "role": "dimension"},
+            {"name": "dst", "label": "To", "type": "string", "role": "dimension"},
+            {"name": "edge", "label": "Relation", "type": "string", "role": "dimension"}
+        ],
+        "rows": [
+            {"src": "Ingest", "dst": "Validate", "edge": "checks"},
+            {"src": "Validate", "dst": "Store"}
+        ],
+        "mapping": {"source": ["src"], "target": ["dst"], "label": ["edge"]}
+    });
+    let normalized_dag = visuals::validate_and_normalize_visual_spec(&dag, None).unwrap();
+    assert_eq!(normalized_dag["rows"][1]["edge"], "");
+}
+
+#[test]
+fn visual_spec_validator_rejects_answer_leaks_urls_cycles_and_ungrounded_numbers() {
+    let prose = "Alpha achieved 98.5% and Beta achieved 91.2%.";
+
+    let answer_title = json!({
+        "visual": "bar",
+        "title": "Correct answer comparison",
+        "fields": [
+            {"name": "m", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "v", "label": "Score", "type": "percent", "role": "measure"}
+        ],
+        "rows": [{"m": "Alpha", "v": 98.5}, {"m": "Beta", "v": 91.2}],
+        "mapping": {"category": ["m"], "value": ["v"]}
+    });
+    assert_eq!(
+        visuals::validate_and_normalize_visual_spec(&answer_title, Some(prose)),
+        Err("answer_leak_title")
+    );
+
+    let gabarito_field = json!({
+        "visual": "bar",
+        "title": "Model scores",
+        "fields": [
+            {"name": "gabarito", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "v", "label": "Score", "type": "percent", "role": "measure"}
+        ],
+        "rows": [{"gabarito": "Alpha", "v": 98.5}, {"gabarito": "Beta", "v": 91.2}],
+        "mapping": {"category": ["gabarito"], "value": ["v"]}
+    });
+    assert_eq!(
+        visuals::validate_and_normalize_visual_spec(&gabarito_field, Some(prose)),
+        Err("answer_leak_field")
+    );
+
+    let highlight_row = json!({
+        "visual": "bar",
+        "title": "Model scores",
+        "fields": [
+            {"name": "m", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "v", "label": "Score", "type": "percent", "role": "measure"}
+        ],
+        "rows": [
+            {"m": "Alpha", "v": 98.5, "highlight": true},
+            {"m": "Beta", "v": 91.2}
+        ],
+        "mapping": {"category": ["m"], "value": ["v"]}
+    });
+    assert_eq!(
+        visuals::validate_and_normalize_visual_spec(&highlight_row, Some(prose)),
+        Err("unknown_row_key")
+    );
+
+    let ungrounded = json!({
+        "visual": "bar",
+        "title": "Model scores",
+        "fields": [
+            {"name": "m", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "v", "label": "Score", "type": "percent", "role": "measure"}
+        ],
+        "rows": [{"m": "Alpha", "v": 98.5}, {"m": "Beta", "v": 77.7}],
+        "mapping": {"category": ["m"], "value": ["v"]}
+    });
+    assert_eq!(
+        visuals::validate_and_normalize_visual_spec(&ungrounded, Some(prose)),
+        Err("ungrounded_number")
+    );
+    // Binary attachment (no local UTF-8 source text) still passes structural checks.
+    assert!(visuals::validate_and_normalize_visual_spec(&ungrounded, None).is_ok());
+
+    let url_row = json!({
+        "visual": "bar",
+        "title": "Model scores",
+        "fields": [
+            {"name": "m", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "v", "label": "Score", "type": "percent", "role": "measure"}
+        ],
+        "rows": [
+            {"m": "https://evil.example/a", "v": 98.5},
+            {"m": "Beta", "v": 91.2}
+        ],
+        "mapping": {"category": ["m"], "value": ["v"]}
+    });
+    assert_eq!(
+        visuals::validate_and_normalize_visual_spec(&url_row, None),
+        Err("row_url_forbidden")
+    );
+
+    let negative_donut = json!({
+        "visual": "donut",
+        "title": "Negative slice",
+        "fields": [
+            {"name": "m", "label": "Model", "type": "string", "role": "dimension"},
+            {"name": "v", "label": "Delta", "type": "float", "role": "measure"}
+        ],
+        "rows": [{"m": "Alpha", "v": 10.0}, {"m": "Beta", "v": -2.0}],
+        "mapping": {"category": ["m"], "value": ["v"]}
+    });
+    assert_eq!(
+        visuals::validate_and_normalize_visual_spec(&negative_donut, None),
+        Err("negative_donut_value")
+    );
+
+    let cyclic_dag = json!({
+        "visual": "layeredDag",
+        "title": "Cyclic pipeline",
+        "fields": [
+            {"name": "src", "label": "From", "type": "string", "role": "dimension"},
+            {"name": "dst", "label": "To", "type": "string", "role": "dimension"}
+        ],
+        "rows": [
+            {"src": "A", "dst": "B"},
+            {"src": "B", "dst": "A"}
+        ],
+        "mapping": {"source": ["src"], "target": ["dst"]}
+    });
+    assert_eq!(
+        visuals::validate_and_normalize_visual_spec(&cyclic_dag, None),
+        Err("dag_cycle")
+    );
+    // Flowchart permits cycles across distinct nodes, still rejects self-loops.
+    let mut flowchart = cyclic_dag;
+    flowchart["visual"] = json!("flowchart");
+    assert!(visuals::validate_and_normalize_visual_spec(&flowchart, None).is_ok());
+}

@@ -1768,3 +1768,128 @@ async fn test_owner_quiz_summary() {
     assert!(no_ver_summary["question_count"].is_null());
     assert!(no_ver_summary["subject"].is_null());
 }
+
+#[tokio::test]
+async fn catalog_questions_returns_accurate_total_across_filters_and_pages() {
+    let (app, _store) = setup_app(MockReports::new(false)).await;
+
+    let (st, s_en) = call(
+        &app,
+        "POST",
+        "/studies",
+        Some("owner-total"),
+        Some(json!({"title":"Physics Optics"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let study_en = s_en["id"].as_str().unwrap();
+    for prompt in [
+        "Optics question one about refraction?",
+        "Optics question two about diffraction?",
+        "Optics question three about reflection?",
+    ] {
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/studies/{study_en}/questions"),
+            Some("owner-total"),
+            Some(json!({
+                "language": "en",
+                "prompt": prompt,
+                "alternatives": [{"id":"a","text":"Yes"},{"id":"b","text":"No"}],
+                "correct_id": "a",
+                "explanation": "Standard optics law."
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_en}/publication"),
+        Some("owner-total"),
+        Some(json!({"title":"Physics Optics","tags":["optics"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, s_pt) = call(
+        &app,
+        "POST",
+        "/studies",
+        Some("owner-total"),
+        Some(json!({"title":"Fisica Basica"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let study_pt = s_pt["id"].as_str().unwrap();
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_pt}/questions"),
+        Some("owner-total"),
+        Some(json!({
+            "language": "pt-BR",
+            "prompt": "Qual e a lei de Snell na optica?",
+            "alternatives": [{"id":"a","text":"Refracao"},{"id":"b","text":"Gravidade"}],
+            "correct_id": "a",
+            "explanation": "Lei de Snell descreve a refracao."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_pt}/publication"),
+        Some("owner-total"),
+        Some(json!({"title":"Fisica Basica","tags":["fisica"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, all_page) = call(&app, "GET", "/catalog/questions?limit=2&offset=0", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(all_page["total"], 4);
+    assert_eq!(all_page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(all_page["has_more"], true);
+
+    let (st, en_page) = call(
+        &app,
+        "GET",
+        "/catalog/questions?language=en&limit=2&offset=2",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(en_page["total"], 3);
+    assert_eq!(en_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(en_page["has_more"], false);
+
+    let (st, past_end) = call(
+        &app,
+        "GET",
+        "/catalog/questions?language=en&limit=2&offset=50",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(past_end["total"], 3);
+    assert_eq!(past_end["items"].as_array().unwrap().len(), 0);
+    assert_eq!(past_end["has_more"], false);
+
+    let (st, filtered) = call(
+        &app,
+        "GET",
+        "/catalog/questions?q=diffraction&language=en&origin=supplied_by_creator",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+}
