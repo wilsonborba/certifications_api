@@ -7,7 +7,8 @@ use image::{Rgb, RgbImage};
 use std::{collections::BTreeMap, io::Cursor};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
-const FONT: &[u8] = include_bytes!("../../../assets/fonts/IBMPlexSansThai-Regular.ttf");
+const FONT: &[u8] =
+    include_bytes!("../../presentation/assets/fonts/IBMPlexSansThai-Regular.ttf");
 const SS: u32 = 2;
 const INK: [u8; 3] = [36, 47, 61];
 const BLUE: [u8; 3] = [57, 96, 125];
