@@ -942,6 +942,10 @@ async fn process_job_with_worker_connection(
     .fetch_all(&store.db)
     .await?;
     let mut grounded_sources = Vec::new();
+    let mut grounded_by_source: std::collections::HashMap<String, Vec<GroundedSource>> =
+        std::collections::HashMap::new();
+    let mut source_labels: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut local_source_texts: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     let mut selected_sources = Vec::new();
@@ -1132,6 +1136,14 @@ async fn process_job_with_worker_connection(
             source.clone(),
             row.get::<String, _>("report_lineage_sha256"),
         ));
+        let readable_label = if !source.filename.trim().is_empty() {
+            source.filename.trim().to_string()
+        } else if !source.external_ref.trim().is_empty() {
+            source.external_ref.trim().to_string()
+        } else {
+            "Source data".to_string()
+        };
+        source_labels.insert(source_id.clone(), readable_label);
         let local_text = current_source_kind == "report" || mime_type.starts_with("text/");
         if local_text {
             let (selected, selection) =
@@ -1160,17 +1172,21 @@ async fn process_job_with_worker_connection(
             let mut supplied = selected.into_bytes();
             if let Some(context) = captured_report_context {
                 if let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&supplied) {
-                    if grounded_sources.len() < 4
-                        && let Ok(grounded) = GroundedSource::from_report(
-                            &source_id,
-                            &sha256,
-                            &rows,
-                            &context,
-                            source.is_restricted,
-                            &source.external_ref,
-                        )
-                    {
-                        grounded_sources.push(grounded);
+                    if let Ok(grounded) = GroundedSource::from_report(
+                        &source_id,
+                        &sha256,
+                        &rows,
+                        &context,
+                        source.is_restricted,
+                        &source.external_ref,
+                    ) {
+                        grounded_by_source
+                            .entry(source_id.clone())
+                            .or_default()
+                            .push(grounded.clone());
+                        if grounded_sources.len() < 4 {
+                            grounded_sources.push(grounded);
+                        }
                     }
                     supplied = serde_json::to_vec(
                         &json!({"certifications_report_source":1,"rows":rows,"context":context}),
@@ -1178,7 +1194,6 @@ async fn process_job_with_worker_connection(
                     .map_err(|_| Error::unavailable())?;
                 }
             } else if !is_report
-                && grounded_sources.len() < 4
                 && ((selection_kind == "all"
                     && (mime_type == "text/csv"
                         || source.filename.to_ascii_lowercase().ends_with(".csv")))
@@ -1186,12 +1201,21 @@ async fn process_job_with_worker_connection(
                     || source.filename.to_ascii_lowercase().ends_with(".md")
                     || supplied.starts_with(b"|")
                     || supplied.windows(2).any(|w| w == b"\n|"))
-                && let Some(mut grounded) = GroundedSource::from_table_text(&source_id, &supplied)
             {
-                grounded.context["original_source_sha256"] = json!(sha256);
-                grounded.context["selection_kind"] = json!(selection_kind);
-                grounded.context["selection_spec"] = json!(selection_spec);
-                grounded_sources.push(grounded);
+                let mut tables = GroundedSource::all_from_table_text(&source_id, &supplied);
+                for grounded in &mut tables {
+                    grounded.context["original_source_sha256"] = json!(sha256);
+                    grounded.context["selection_kind"] = json!(selection_kind);
+                    grounded.context["selection_spec"] = json!(selection_spec);
+                }
+                if let Some(first) = tables.first()
+                    && grounded_sources.len() < 4
+                {
+                    grounded_sources.push(first.clone());
+                }
+                if !tables.is_empty() {
+                    grounded_by_source.insert(source_id.clone(), tables);
+                }
             }
             sources.push(GenerationSource {
                 source_id: source_id.clone(),
@@ -1524,7 +1548,7 @@ async fn process_job_with_worker_connection(
         .map(|p| p.trim().to_ascii_lowercase())
         .collect();
     let mut accepted = Vec::new();
-    for q in generated {
+    for mut q in generated {
         if !allowed_sources.contains(&q.source_id) {
             return fail_job!(
                 store,
@@ -1543,9 +1567,14 @@ async fn process_job_with_worker_connection(
             )
             .await;
         }
-        let validated_visual_spec = match q.visual_spec.as_ref() {
+        let fallback_label = source_labels
+            .get(&q.source_id)
+            .map(String::as_str)
+            .unwrap_or("Source data");
+        q.citation_ref = generation_visuals::sanitize_citation_ref(&q.citation_ref, fallback_label);
+        let source_text = local_source_texts.get(&q.source_id).map(String::as_str);
+        let mut validated_visual_spec = match q.visual_spec.as_ref() {
             Some(raw_spec) => {
-                let source_text = local_source_texts.get(&q.source_id).map(String::as_str);
                 match generation_visuals::validate_and_normalize_visual_spec(raw_spec, source_text)
                 {
                     Ok(normalized) => match serde_json::to_string(&normalized) {
@@ -1575,6 +1604,22 @@ async fn process_job_with_worker_connection(
             }
             None => None,
         };
+        if validated_visual_spec.is_none()
+            && q.visual_refs.is_empty()
+            && let Some(tables) = grounded_by_source.get(&q.source_id)
+        {
+            let alt_texts: Vec<String> = q.alternatives.iter().map(|a| a.text.clone()).collect();
+            if let Some(synthesized) = generation_visuals::synthesize_visual_spec_for_question(
+                tables,
+                &q.prompt,
+                &q.citation_ref,
+                &alt_texts,
+                source_text,
+            ) && let Ok(encoded) = serde_json::to_string(&synthesized)
+            {
+                validated_visual_spec = Some(encoded);
+            }
+        }
         let key = q.prompt.trim().to_ascii_lowercase();
         if seen_prompts.insert(key) {
             accepted.push((q, validated_visual_spec));
