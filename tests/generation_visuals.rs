@@ -453,3 +453,89 @@ fn visual_spec_validator_rejects_answer_leaks_urls_cycles_and_ungrounded_numbers
     flowchart["visual"] = json!("flowchart");
     assert!(visuals::validate_and_normalize_visual_spec(&flowchart, None).is_ok());
 }
+
+#[test]
+fn deterministic_grounded_source_synthesis_covers_line_hbar_grouped_bar_table_and_dag() {
+    // 1. 6-row Portuguese monthly CSV: targeted measure selects `line`, mixed-unit general prompt selects `table`.
+    let monthly_csv = "Mês,Receita (R$ mil),Clientes,Margem (%)\nJaneiro,120,450,22.5%\nFevereiro,135,480,23.1%\nMarço,150,510,24.0%\nAbril,142,495,22.8%\nMaio,168,540,25.4%\nJunho,190,600,26.2%\n";
+    let csv_source = GroundedSource::from_table_text("csv-1", monthly_csv.as_bytes()).unwrap();
+    let line_spec = visuals::synthesize_visual_spec_from_grounded_source_with_text(
+        &csv_source,
+        "Qual foi o mês com a maior receita em mil reais conforme os dados fornecidos?",
+        &["Janeiro".into(), "Junho".into()],
+        Some(monthly_csv),
+    )
+    .unwrap();
+    assert_eq!(line_spec["visual"], "line");
+    assert_eq!(line_spec["fields"].as_array().unwrap().len(), 2);
+    assert_eq!(line_spec["rows"].as_array().unwrap().len(), 6);
+    assert_eq!(line_spec["rows"][5][line_spec["mapping"]["values"][0].as_str().unwrap()], 190);
+
+    let table_spec = visuals::synthesize_visual_spec_from_grounded_source_with_text(
+        &csv_source,
+        "Qual mês apresenta o melhor equilíbrio geral nos indicadores mensais?",
+        &["Maio".into(), "Junho".into()],
+        Some(monthly_csv),
+    )
+    .unwrap();
+    assert_eq!(table_spec["visual"], "table");
+    assert_eq!(table_spec["fields"].as_array().unwrap().len(), 4);
+
+    // 2. Multi-table Markdown document with headings and bold headers.
+    let regional_md = "# Relatório Anual\n\n## Desempenho por Região\n\n| **Região** | **Receita (R$ mil)** | **Meta (R$ mil)** |\n| --- | ---: | ---: |\n| Norte | 120 | 110 |\n| Sul | 240 | 220 |\n| Sudeste | 410 | 400 |\n\n## SLA por Canal\n\n| Canal | SLA (%) |\n| --- | ---: |\n| Chat | 98.5% |\n| Email | 94.0% |\n| Telefone | 91.2% |\n";
+    let md_tables = GroundedSource::all_from_table_text("md-1", regional_md.as_bytes());
+    assert_eq!(md_tables.len(), 2);
+    assert_eq!(md_tables[0].context["title"], "Desempenho por Região");
+    assert_eq!(md_tables[1].context["title"], "SLA por Canal");
+
+    // Prompt comparing both compatible-scale USD/R$ mil measures -> groupedBar on table 1.
+    let grouped_spec = visuals::synthesize_visual_spec_for_question(
+        &md_tables,
+        "Em qual região a diferença entre desempenho e objetivo foi maior?",
+        "Desempenho por Região",
+        &["Norte".into(), "Sul".into(), "Sudeste".into()],
+        Some(regional_md),
+    )
+    .unwrap();
+    assert_eq!(grouped_spec["visual"], "groupedBar");
+    assert_eq!(grouped_spec["title"], "Desempenho por Região");
+    assert_eq!(grouped_spec["mapping"]["values"].as_array().unwrap().len(), 2);
+
+    // Prompt mentioning SLA/Chat -> selects table 2 as hbar!
+    let sla_spec = visuals::synthesize_visual_spec_for_question(
+        &md_tables,
+        "Qual canal teve o maior SLA?",
+        "SLA por Canal",
+        &["Chat".into(), "Email".into(), "Telefone".into()],
+        Some(regional_md),
+    )
+    .unwrap();
+    assert_eq!(sla_spec["visual"], "hbar");
+    assert_eq!(sla_spec["title"], "SLA por Canal");
+    assert_eq!(sla_spec["rows"].as_array().unwrap().len(), 3);
+
+    // 3. Directed relation table -> layeredDag.
+    let dag_csv = "source,target,relation\nIngest,Validate,checks\nValidate,Persist,stores\n";
+    let dag_source = GroundedSource::from_table_text("dag-1", dag_csv.as_bytes()).unwrap();
+    let dag_spec = visuals::synthesize_visual_spec_from_grounded_source(
+        &dag_source,
+        "Which stage follows Validate?",
+        &["Ingest".into(), "Persist".into()],
+    )
+    .unwrap();
+    assert_eq!(dag_spec["visual"], "layeredDag");
+    assert_eq!(dag_spec["rows"].as_array().unwrap().len(), 2);
+
+    // 4. Citation sanitization replaces leaked internal hashes cleanly.
+    assert_eq!(
+        visuals::sanitize_citation_ref(
+            "cert-visual-v1:fcabb5a5b42f7572f40c20fd84efa1d00aeb7b3245393e1b8b51d9c066723082",
+            "indicadores_mensais.csv"
+        ),
+        "indicadores_mensais.csv"
+    );
+    assert_eq!(
+        visuals::sanitize_citation_ref("Tabela 1 - Desempenho por Região", "desempenho_regional.md"),
+        "Tabela 1 - Desempenho por Região"
+    );
+}
