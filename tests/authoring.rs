@@ -3046,12 +3046,134 @@ async fn draft_finalization_reveal_and_blind_reuse_keep_distinct_authority() {
         StatusCode::PRECONDITION_REQUIRED
     );
     let reveal = format!("{full}/answer-reveal");
-    assert_eq!(call(&app,"POST",&reveal,"blind-owner",None,Some(json!({"expected_version_id":question["version_id"],"acknowledge_practice_only":false}))).await.0,StatusCode::UNPROCESSABLE_ENTITY);
+    let (reused_st, reused_err) = call(
+        &app,
+        "POST",
+        &reveal,
+        "blind-owner",
+        None,
+        Some(json!({"expected_version_id":question["version_id"],"acknowledge_practice_only":true})),
+    )
+    .await;
+    assert_eq!(reused_st, StatusCode::CONFLICT, "{reused_err}");
+    assert!(
+        reused_err.to_string().contains("reused_question_immutable"),
+        "expected reused_question_immutable, got {reused_err}"
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM quiz_answer_knowledge WHERE actor_id='blind-owner'",
+    )
+    .fetch_one(&store.db)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    let (_, still_clean) = call(
+        &app,
+        "GET",
+        &format!("/studies/{target_id}"),
+        "blind-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(still_clean["study"]["answer_knowledge_known"], false);
+
+    // Now test explicit reveal, finalization, publication, and exact-version knowledge
+    // carryover on an owned blind generated draft question (non-reused).
+    let (_, gen_study) = call(
+        &app,
+        "POST",
+        "/studies",
+        "blind-owner",
+        None,
+        Some(json!({"title":"Blind generated draft"})),
+    )
+    .await;
+    let gen_study_id = gen_study["id"].as_str().unwrap().to_string();
+    let gen_quiz_id = "blind-gen-quiz";
+    let gen_quiz_ver_id = "blind-gen-quiz-v1";
+    let gen_q_id = "blind-gen-q1";
+    let gen_qv_id = "blind-gen-qv1";
+    let gen_doc_id = "blind-gen-doc1";
+    store
+        .docs
+        .put_immutable(
+            gen_doc_id,
+            &json!({
+                "prompt": "How many sides has a pentagon?",
+                "alternatives": [{"id":"a","text":"Five"},{"id":"b","text":"Six"}],
+                "correct_id": "a",
+                "explanation": "A pentagon has five sides.",
+                "citation_ref": "p1:0-20",
+                "visual_ids": []
+            }),
+        )
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO quizzes(id,owner_id,study_id,visibility,origin,active_version_id,lifecycle_status,created_at,updated_at) VALUES($1,'blind-owner',$2,'private','generated_with_cortex',$3,'draft',1,1)")
+        .bind(gen_quiz_id)
+        .bind(&gen_study_id)
+        .bind(gen_quiz_ver_id)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE studies SET status='active', quiz_id=$1 WHERE id=$2")
+        .bind(gen_quiz_id)
+        .bind(&gen_study_id)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO quiz_versions(id,quiz_id,version_num,title,created_at) VALUES($1,$2,1,'Blind generated draft',1)")
+        .bind(gen_quiz_ver_id)
+        .bind(gen_quiz_id)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO questions(id,owner_id,origin,created_at) VALUES($1,'blind-owner','generated_with_cortex',1)")
+        .bind(gen_q_id)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO question_versions(id,question_id,version_num,language,schema_name,schema_version,couch_doc_id,created_at) VALUES($1,$2,1,'en','question-v2',2,$3,1)")
+        .bind(gen_qv_id)
+        .bind(gen_q_id)
+        .bind(gen_doc_id)
+        .execute(&store.db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO quiz_version_questions(quiz_version_id,position,question_version_id,source_scope) VALUES($1,0,$2,'generated_from_current_selected_sources')")
+        .bind(gen_quiz_ver_id)
+        .bind(gen_qv_id)
+        .execute(&store.db)
+        .await
+        .unwrap();
+
+    let gen_full = format!("/studies/{gen_study_id}/questions/{gen_q_id}");
+    assert_eq!(
+        call(&app, "GET", &gen_full, "blind-owner", None, None)
+            .await
+            .0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let gen_reveal = format!("{gen_full}/answer-reveal");
     assert_eq!(
         call(
             &app,
             "POST",
-            &reveal,
+            &gen_reveal,
+            "blind-owner",
+            None,
+            Some(json!({"expected_version_id":gen_qv_id,"acknowledge_practice_only":false}))
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &gen_reveal,
             "blind-owner",
             None,
             Some(json!({"expected_version_id":"stale","acknowledge_practice_only":true}))
@@ -3070,16 +3192,115 @@ async fn draft_finalization_reveal_and_blind_reuse_keep_distinct_authority() {
     let (status, revealed) = call(
         &app,
         "POST",
-        &reveal,
+        &gen_reveal,
         "blind-owner",
         None,
-        Some(
-            json!({"expected_version_id":question["version_id"],"acknowledge_practice_only":true}),
-        ),
+        Some(json!({"expected_version_id":gen_qv_id,"acknowledge_practice_only":true})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{revealed}");
     assert_eq!(revealed["correct_id"], "a");
+    assert_eq!(
+        call(&app, "GET", &gen_full, "blind-owner", None, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "GET", &gen_full, "other-owner", None, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{gen_study_id}/finalization"),
+            "blind-owner",
+            None,
+            Some(json!({"expected_quiz_version_id":"stale"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, finished) = call(
+        &app,
+        "POST",
+        &format!("/studies/{gen_study_id}/finalization"),
+        "blind-owner",
+        None,
+        Some(json!({"expected_quiz_version_id":gen_quiz_ver_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{finished}");
+    assert_eq!(finished["quiz_lifecycle"], "active");
+    assert_eq!(finished["visibility"], "private");
+    assert_eq!(finished["answer_knowledge_known"], true);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{gen_study_id}/questions"),
+            "blind-owner",
+            None,
+            Some(body)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{gen_study_id}/questions/reuse"),
+            "blind-owner",
+            None,
+            Some(json!({"question_version_ids":[question["version_id"]]}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{gen_study_id}/publication"),
+            "blind-owner",
+            None,
+            Some(json!({"title":"Changed"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, publication) = call(
+        &app,
+        "POST",
+        &format!("/studies/{gen_study_id}/publication"),
+        "blind-owner",
+        None,
+        Some(json!({"expected_quiz_version_id":gen_quiz_ver_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{publication}");
+    assert_eq!(publication["id"], gen_quiz_id);
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/studies/{gen_study_id}/draft-adoption"),
+            "blind-owner",
+            None,
+            Some(json!({"expected_quiz_version_id":gen_quiz_ver_id}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
     let (_, copied) = call(
         &app,
         "POST",
@@ -3096,7 +3317,7 @@ async fn draft_finalization_reveal_and_blind_reuse_keep_distinct_authority() {
         &format!("/studies/{copied_id}/questions/reuse"),
         "blind-owner",
         None,
-        Some(json!({"question_version_ids":[question["version_id"]]})),
+        Some(json!({"question_version_ids":[gen_qv_id]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{copied_membership}");
@@ -3130,7 +3351,7 @@ async fn draft_finalization_reveal_and_blind_reuse_keep_distinct_authority() {
             &format!("/studies/{other}/questions/reuse"),
             "clean-other",
             None,
-            Some(json!({"question_version_ids":[question["version_id"]]}))
+            Some(json!({"question_version_ids":[gen_qv_id]}))
         )
         .await
         .0,
@@ -3146,104 +3367,7 @@ async fn draft_finalization_reveal_and_blind_reuse_keep_distinct_authority() {
     )
     .await;
     assert_eq!(other_detail["study"]["answer_knowledge_known"], false);
-
-    assert_eq!(
-        call(&app, "GET", &full, "blind-owner", None, None).await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        call(&app, "GET", &full, "other-owner", None, None).await.0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/studies/{target_id}/finalization"),
-            "blind-owner",
-            None,
-            Some(json!({"expected_quiz_version_id":"stale"}))
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
-    let (status, finished) = call(
-        &app,
-        "POST",
-        &format!("/studies/{target_id}/finalization"),
-        "blind-owner",
-        None,
-        Some(json!({"expected_quiz_version_id":version})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{finished}");
-    assert_eq!(finished["quiz_lifecycle"], "active");
-    assert_eq!(finished["visibility"], "private");
-    assert_eq!(finished["answer_knowledge_known"], true);
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/studies/{target_id}/questions"),
-            "blind-owner",
-            None,
-            Some(body)
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/studies/{target_id}/questions/reuse"),
-            "blind-owner",
-            None,
-            Some(json!({"question_version_ids":[question["version_id"]]}))
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/studies/{target_id}/publication"),
-            "blind-owner",
-            None,
-            Some(json!({"title":"Changed"}))
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
-    let (status, publication) = call(
-        &app,
-        "POST",
-        &format!("/studies/{target_id}/publication"),
-        "blind-owner",
-        None,
-        Some(json!({"expected_quiz_version_id":version})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{publication}");
-    assert_eq!(publication["id"], quiz);
-    assert_eq!(
-        call(
-            &app,
-            "POST",
-            &format!("/studies/{target_id}/draft-adoption"),
-            "blind-owner",
-            None,
-            Some(json!({"expected_quiz_version_id":version}))
-        )
-        .await
-        .0,
-        StatusCode::CONFLICT
-    );
+    let _ = (quiz, version);
 }
 
 #[path = "common/postgres_migrations.rs"]
@@ -3308,6 +3432,12 @@ async fn lifecycle_postgres_migration_retains_legacy_and_serializes_reveal_final
     .unwrap();
     sqlx::raw_sql(include_str!(
         "../migrations/026_v2_generated_visual_provenance.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/027_v2_question_visual_specs.sql"
     ))
     .execute(&pool)
     .await
@@ -4056,4 +4186,118 @@ async fn manual_quiz_title_postgres_contract() {
     manual_title_history_contract(&app, &store).await;
     custom_title_snapshot_contract(&app, &store).await;
     store.db.close().await;
+}
+
+#[tokio::test]
+async fn reused_public_question_reveal_rejected_with_409_and_zero_knowledge_recorded() {
+    let (app, store, _) = setup_app().await;
+
+    let (st, src_study) = call(
+        &app,
+        "POST",
+        "/studies",
+        "pub-owner",
+        None,
+        Some(json!({"title":"Public Bank"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let src_id = src_study["id"].as_str().unwrap();
+    let (st, q) = call(
+        &app,
+        "POST",
+        &format!("/studies/{src_id}/questions"),
+        "pub-owner",
+        None,
+        Some(json!({
+            "language": "en",
+            "prompt": "Which gas makes up most of Earth atmosphere?",
+            "alternatives": [{"id":"a","text":"Nitrogen"},{"id":"b","text":"Oxygen"}],
+            "correct_id": "a",
+            "explanation": "Nitrogen is roughly 78 percent."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{src_id}/publication"),
+        "pub-owner",
+        None,
+        Some(json!({"title":"Public Bank","tags":["science"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, draft_study) = call(
+        &app,
+        "POST",
+        "/studies",
+        "reuser-owner",
+        None,
+        Some(json!({"title":"My Reuse Draft"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let draft_id = draft_study["id"].as_str().unwrap();
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{draft_id}/questions/reuse"),
+        "reuser-owner",
+        None,
+        Some(json!({"question_version_ids":[q["version_id"]]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let qid = q["id"].as_str().unwrap();
+    let reveal_uri = format!("/studies/{draft_id}/questions/{qid}/answer-reveal");
+    for ack in [true, false] {
+        let (st, body) = call(
+            &app,
+            "POST",
+            &reveal_uri,
+            "reuser-owner",
+            None,
+            Some(json!({
+                "expected_version_id": q["version_id"],
+                "acknowledge_practice_only": ack
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("reused_question_immutable"),
+            "expected reused_question_immutable, got {body}"
+        );
+    }
+
+    let quiz_knowledge: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM quiz_answer_knowledge WHERE actor_id = 'reuser-owner'",
+    )
+    .fetch_one(&store.db)
+    .await
+    .unwrap();
+    let question_knowledge: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM question_answer_knowledge WHERE actor_id = 'reuser-owner'",
+    )
+    .fetch_one(&store.db)
+    .await
+    .unwrap();
+    assert_eq!(quiz_knowledge, 0);
+    assert_eq!(question_knowledge, 0);
+
+    let (st, detail) = call(
+        &app,
+        "GET",
+        &format!("/studies/{draft_id}"),
+        "reuser-owner",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail["study"]["answer_knowledge_known"], false);
 }
