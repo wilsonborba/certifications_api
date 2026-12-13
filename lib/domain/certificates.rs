@@ -17,9 +17,11 @@ use krilla::{Data, Document};
 use serde::Serialize;
 use sqlx::Row;
 
-const REGULAR_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSansThai-Regular.ttf");
-const BOLD_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSansThai-Bold.ttf");
-pub const ASODYA_LOGO_BYTES: &[u8] = include_bytes!("../../assets/asodya_logo.png");
+const REGULAR_FONT_BYTES: &[u8] =
+    include_bytes!("../presentation/assets/fonts/IBMPlexSansThai-Regular.ttf");
+const BOLD_FONT_BYTES: &[u8] =
+    include_bytes!("../presentation/assets/fonts/IBMPlexSansThai-Bold.ttf");
+pub const ASODYA_LOGO_BYTES: &[u8] = include_bytes!("../presentation/assets/asodya_logo.png");
 
 #[derive(Clone, Debug, Serialize)]
 pub struct HolderIdentity {
