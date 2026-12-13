@@ -60,6 +60,8 @@ pub struct AuthorQuestion {
     pub explanation: String,
     pub citation_ref: String,
     pub visuals: Vec<QuestionVisual>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_spec: Option<Value>,
 }
 
 /// Owner-authorized composition metadata. Answers are fetched only for an
@@ -77,6 +79,8 @@ pub struct AuthorQuestionPreview {
     pub prompt: String,
     pub alternatives: Value,
     pub visuals: Vec<QuestionVisual>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_spec: Option<Value>,
 }
 
 impl From<AuthorQuestion> for AuthorQuestionPreview {
@@ -93,6 +97,7 @@ impl From<AuthorQuestion> for AuthorQuestionPreview {
             prompt: question.prompt,
             alternatives: crate::domain::question_projection::alternatives(&question.alternatives),
             visuals: question.visuals,
+            visual_spec: question.visual_spec,
         }
     }
 }
@@ -372,9 +377,11 @@ async fn load_question_detail(
     qv_id: &str,
 ) -> Result<AuthorQuestion> {
     let row = sqlx::query(
-        "SELECT q.origin, qv.version_num, qv.language, qv.couch_doc_id, qv.schema_name, qv.schema_version
+        "SELECT q.origin, qv.version_num, qv.language, qv.couch_doc_id, qv.schema_name, qv.schema_version,
+                qvs.visual_spec_json
          FROM questions q
          JOIN question_versions qv ON qv.question_id = q.id
+         LEFT JOIN question_version_visual_specs qvs ON qvs.question_version_id = qv.id
          WHERE q.id = $1 AND qv.id = $2",
     )
     .bind(question_id)
@@ -390,6 +397,8 @@ async fn load_question_detail(
         &doc,
     )?;
     let visuals = load_visuals(store, &ids, question_id).await?;
+    let visual_spec_raw: Option<String> = row.try_get("visual_spec_json").ok().flatten();
+    let visual_spec = crate::domain::generation_visuals::parse_stored_visual_spec(visual_spec_raw)?;
     Ok(AuthorQuestion {
         id: question_id.to_string(),
         version_id: qv_id.to_string(),
@@ -405,6 +414,7 @@ async fn load_question_detail(
         explanation: doc["explanation"].as_str().unwrap_or("").to_string(),
         citation_ref: doc["citation_ref"].as_str().unwrap_or("").to_string(),
         visuals,
+        visual_spec,
     })
 }
 
@@ -1148,6 +1158,13 @@ pub async fn update_question(
                 .execute(&mut *tx)
                 .await?;
         }
+        crate::domain::generation_visuals::copy_visual_spec_in_tx(
+            &mut tx,
+            &current_qv_id,
+            &new_qv_id,
+            ts,
+        )
+        .await?;
         let mut next_items = items.clone();
         for item in &mut next_items {
             if item.question_id == question_id {
@@ -2337,6 +2354,13 @@ async fn upload_question_visual_locked(
             sqlx::query("INSERT INTO question_version_visual_refs(question_version_id, visual_id) VALUES($1,$2)")
                 .bind(&next_qv_id).bind(id).execute(&mut *tx).await?;
         }
+        crate::domain::generation_visuals::copy_visual_spec_in_tx(
+            &mut tx,
+            &job_qv_id,
+            &next_qv_id,
+            ts,
+        )
+        .await?;
         Ok::<String, Error>(next_quiz_version_id)
     }.await;
     let result_quiz_version_id = match publish {
@@ -2708,14 +2732,29 @@ pub async fn reveal_answer(
     question_id: &str,
     input: RevealAnswerInput,
 ) -> Result<AuthorQuestion> {
+    let (_, qid) = load_owned_study_quiz(store, caller, study_id).await?;
+    let qid = qid.ok_or_else(Error::missing)?;
+    let (_, pre_items) = current_quiz_version_questions(store, &qid).await?;
+    let pre_item = pre_items
+        .into_iter()
+        .find(|i| i.question_id == question_id)
+        .ok_or_else(Error::missing)?;
+    if pre_item.source_scope == REUSED_PUBLIC_VERSION {
+        return Err(Error::conflict(
+            "reused_question_immutable: Publicly reused question versions cannot be edited or revealed for editing in this quiz",
+        ));
+    }
     if !input.acknowledge_practice_only {
         return Err(Error::unprocessable(
             "practice_acknowledgement_required: Confirm permanent practice-only eligibility before revealing answers",
         ));
     }
-    let (_, qid) = load_owned_study_quiz(store, caller, study_id).await?;
-    let qid = qid.ok_or_else(Error::missing)?;
     let result = get_study_question_for_edit(store, caller, study_id, question_id).await?;
+    if result.source_scope == REUSED_PUBLIC_VERSION || result.origin == REUSED_PUBLIC_VERSION {
+        return Err(Error::conflict(
+            "reused_question_immutable: Publicly reused question versions cannot be edited or revealed for editing in this quiz",
+        ));
+    }
     let mut tx = store.db.begin().await?;
     crate::domain::lifecycle::require_draft(store, &mut tx, &qid).await?;
     let (_, items) = current_quiz_version_questions_in_tx(&mut tx, &qid).await?;
@@ -2723,6 +2762,11 @@ pub async fn reveal_answer(
         .into_iter()
         .find(|i| i.question_id == question_id)
         .ok_or_else(Error::missing)?;
+    if item.source_scope == REUSED_PUBLIC_VERSION {
+        return Err(Error::conflict(
+            "reused_question_immutable: Publicly reused question versions cannot be edited or revealed for editing in this quiz",
+        ));
+    }
     if item.question_version_id != input.expected_version_id {
         return Err(Error::conflict(
             "question_version_changed: Reload the selected question before revealing its answer",

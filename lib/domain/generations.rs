@@ -942,6 +942,8 @@ async fn process_job_with_worker_connection(
     .fetch_all(&store.db)
     .await?;
     let mut grounded_sources = Vec::new();
+    let mut local_source_texts: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut selected_sources = Vec::new();
     let mut sources = Vec::with_capacity(source_rows.len());
     let mut source_ids = Vec::with_capacity(source_rows.len());
@@ -1154,6 +1156,7 @@ async fn process_job_with_worker_connection(
                 "text/csv" => "csv",
                 _ => "txt",
             };
+            local_source_texts.insert(source_id.clone(), selected.clone());
             let mut supplied = selected.into_bytes();
             if let Some(context) = captured_report_context {
                 if let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&supplied) {
@@ -1179,7 +1182,10 @@ async fn process_job_with_worker_connection(
                 && ((selection_kind == "all"
                     && (mime_type == "text/csv"
                         || source.filename.to_ascii_lowercase().ends_with(".csv")))
-                    || supplied.starts_with(b"|"))
+                    || mime_type == "text/markdown"
+                    || source.filename.to_ascii_lowercase().ends_with(".md")
+                    || supplied.starts_with(b"|")
+                    || supplied.windows(2).any(|w| w == b"\n|"))
                 && let Some(mut grounded) = GroundedSource::from_table_text(&source_id, &supplied)
             {
                 grounded.context["original_source_sha256"] = json!(sha256);
@@ -1432,16 +1438,19 @@ async fn process_job_with_worker_connection(
             return fail_job!(store, job_id, code, message).await;
         }
         if generated.len() != correction.questions.len()
-            || generated
-                .iter()
-                .zip(&correction.questions)
-                .any(|(old, new)| old.visual_refs != new.visual_refs)
+            || generated.iter().zip(&correction.questions).any(|(old, new)| {
+                old.visual_refs != new.visual_refs
+                    || !generation_visuals::visual_specs_equivalent(
+                        old.visual_spec.as_ref(),
+                        new.visual_spec.as_ref(),
+                    )
+            })
         {
             return fail_job!(
                 store,
                 job_id,
                 "invalid_cortex_output",
-                "Language correction changed immutable visual references"
+                "Language correction changed immutable visual references or visual_spec"
             )
             .await;
         }
@@ -1534,9 +1543,41 @@ async fn process_job_with_worker_connection(
             )
             .await;
         }
+        let validated_visual_spec = match q.visual_spec.as_ref() {
+            Some(raw_spec) => {
+                let source_text = local_source_texts.get(&q.source_id).map(String::as_str);
+                match generation_visuals::validate_and_normalize_visual_spec(raw_spec, source_text)
+                {
+                    Ok(normalized) => match serde_json::to_string(&normalized) {
+                        Ok(encoded) => Some(encoded),
+                        Err(_) => {
+                            tracing::warn!(
+                                module = "generation_visuals",
+                                job_id = %job_id,
+                                source_id = %q.source_id,
+                                reason = "spec_encode_failed",
+                                "Dropping invalid model visual_spec; keeping text question"
+                            );
+                            None
+                        }
+                    },
+                    Err(reason) => {
+                        tracing::warn!(
+                            module = "generation_visuals",
+                            job_id = %job_id,
+                            source_id = %q.source_id,
+                            reason = reason,
+                            "Dropping invalid model visual_spec; keeping text question"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let key = q.prompt.trim().to_ascii_lowercase();
         if seen_prompts.insert(key) {
-            accepted.push(q);
+            accepted.push((q, validated_visual_spec));
         }
     }
 
@@ -1548,8 +1589,8 @@ async fn process_job_with_worker_connection(
     let ts = now();
     let selected_visual_sources: HashSet<_> = accepted
         .iter()
-        .filter(|question| !question.visual_refs.is_empty())
-        .map(|question| question.source_id.as_str())
+        .filter(|(question, spec)| !question.visual_refs.is_empty() || spec.is_some())
+        .map(|(question, _)| question.source_id.as_str())
         .collect();
     for (source, lineage) in &selected_sources {
         if selected_visual_sources.contains(source.id.as_str())
@@ -1564,7 +1605,7 @@ async fn process_job_with_worker_connection(
     let mut visuals_by_question = std::collections::BTreeMap::new();
     let mut doc_ids: Vec<String> = Vec::with_capacity(accepted.len());
     let mut saved_questions = Vec::with_capacity(accepted.len());
-    for q in &accepted {
+    for (q, validated_visual_spec) in &accepted {
         if worker_connection.is_some()
             && let Err(error) =
                 execute_worker_state_query(store, worker_connection, sqlx::query("SELECT 1")).await
@@ -1625,6 +1666,7 @@ async fn process_job_with_worker_connection(
             doc_id,
             q.source_id.clone(),
             q.citation_ref.clone(),
+            validated_visual_spec.clone(),
         ));
     }
     let saved_count = saved_questions.len() as i64;
@@ -1732,7 +1774,9 @@ async fn process_job_with_worker_connection(
         .fetch_one(&mut *tx)
         .await?;
 
-        for (question_id, qv_id, doc_id, source_id, citation_ref) in &saved_questions {
+        for (question_id, qv_id, doc_id, source_id, citation_ref, visual_spec_json) in
+            &saved_questions
+        {
             sqlx::query("INSERT INTO questions(id, owner_id, origin, created_at) VALUES($1, $2, 'generated_with_cortex', $3)")
                 .bind(question_id)
                 .bind(&caller.user_id)
@@ -1776,6 +1820,16 @@ async fn process_job_with_worker_connection(
                 let artifact=staged_visuals.iter().find(|v|v.id==*visual_id).ok_or_else(Error::unavailable)?;
                 generation_visuals::persist_in_tx(&mut tx,artifact,generation_visuals::VisualPlacement{owner:&caller.user_id,study:&job.study_id,quiz:&quiz_id,question:question_id,question_version:qv_id,quiz_version:&quiz_version_id,created_at:ts}).await?;
             }}
+            if let Some(spec_json) = visual_spec_json {
+                generation_visuals::persist_visual_spec_in_tx(
+                    &mut tx,
+                    qv_id,
+                    spec_json,
+                    Some(source_id.as_str()),
+                    ts,
+                )
+                .await?;
+            }
             next_position += 1;
         }
 

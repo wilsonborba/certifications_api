@@ -2,6 +2,15 @@
 //! Values and presentation metadata are supplied by the authorized source adapter,
 //! never by the model. The model can select a stable reference, not invent a chart.
 mod raster;
+mod spec;
+
+pub use spec::{
+    ALLOWED_VISUAL_TYPES, MAX_VISUAL_SPEC_BYTES, parse_formatted_number,
+    validate_and_normalize_visual_spec, visual_specs_equivalent,
+};
+pub(crate) use spec::{
+    copy_visual_spec_in_tx, parse_stored_visual_spec, persist_visual_spec_in_tx,
+};
 
 use crate::{
     core::{Error, Result},
@@ -95,36 +104,22 @@ impl GroundedSource {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        if !(3..=MAX_VISIBLE_ROWS + 2).contains(&lines.len()) {
-            return None;
-        }
-        let markdown = lines[0].trim().starts_with('|')
-            && lines[1]
-                .chars()
-                .all(|c| c.is_whitespace() || matches!(c, '|' | '-' | ':'));
-        let parsed: Option<Vec<Vec<String>>> = if markdown {
-            Some(
-                lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != 1)
-                    .map(|(_, line)| {
-                        line.trim()
-                            .trim_matches('|')
-                            .split('|')
-                            .map(|cell| cell.trim().to_string())
-                            .collect()
-                    })
-                    .collect(),
-            )
+        let (markdown, parsed) = if let Some(table) = extract_first_markdown_table(text) {
+            (true, table)
         } else {
-            lines.iter().map(|line| parse_csv_line(line)).collect()
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            if !(3..=MAX_VISIBLE_ROWS + 1).contains(&lines.len()) {
+                return None;
+            }
+            let csv = lines
+                .iter()
+                .map(|line| parse_csv_line(line))
+                .collect::<Option<Vec<_>>>()?;
+            (false, csv)
         };
-        let parsed = parsed?;
         let headers = parsed.first()?;
         if !(2..=MAX_VISIBLE_FIELDS).contains(&headers.len())
             || headers.iter().any(|s| !bounded_text(s, 80))
@@ -135,7 +130,8 @@ impl GroundedSource {
             return None;
         }
         let cells = &parsed[1..];
-        if cells.len() > MAX_VISIBLE_ROWS
+        if cells.is_empty()
+            || cells.len() > MAX_VISIBLE_ROWS
             || cells
                 .iter()
                 .any(|row| row.len() != headers.len() || row.iter().any(|v| !bounded_text(v, 80)))
@@ -336,8 +332,63 @@ fn bounded_text(text: &str, limit: usize) -> bool {
         && !text.chars().any(|c| c.is_control())
 }
 fn number(text: &str) -> Option<f64> {
-    let n = text.trim().parse::<f64>().ok()?;
-    n.is_finite().then_some(n)
+    spec::parse_formatted_number(text)
+}
+fn split_markdown_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || (!trimmed.starts_with('|') && !trimmed.ends_with('|')) {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<String> = inner
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect();
+    (cells.len() >= 2).then_some(cells)
+}
+fn is_markdown_separator(line: &str, expected_cols: usize) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || !trimmed.contains('-')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '|' | '-' | ':'))
+    {
+        return false;
+    }
+    let Some(cells) = split_markdown_row(trimmed) else {
+        return false;
+    };
+    cells.len() == expected_cols
+        && cells
+            .iter()
+            .all(|cell| !cell.is_empty() && cell.contains('-') && cell.chars().all(|c| matches!(c, '-' | ':')))
+}
+fn extract_first_markdown_table(text: &str) -> Option<Vec<Vec<String>>> {
+    let raw_lines: Vec<&str> = text.lines().collect();
+    for i in 0..raw_lines.len().saturating_sub(2) {
+        let Some(headers) = split_markdown_row(raw_lines[i]) else {
+            continue;
+        };
+        if !is_markdown_separator(raw_lines[i + 1], headers.len()) {
+            continue;
+        }
+        let mut rows = vec![headers];
+        for &line in &raw_lines[i + 2..] {
+            if line.trim().is_empty() {
+                break;
+            }
+            let Some(cells) = split_markdown_row(line) else {
+                break;
+            };
+            rows.push(cells);
+        }
+        if rows.len() >= 2 {
+            return Some(rows);
+        }
+    }
+    None
 }
 fn scalar_text(value: &Value) -> String {
     value

@@ -63,6 +63,7 @@ impl CortexClient for MockCortex {
                 questions: (0..req.count)
                     .map(|idx| GeneratedQuestion {
                         visual_refs: Vec::new(),
+                        visual_spec: None,
                         prompt: format!("Estimate test question {idx}?"),
                         alternatives: vec![
                             GeneratedAlternative {

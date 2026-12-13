@@ -800,3 +800,139 @@ async fn provenance_totals_reconcile_correct_wrong_and_unanswered_memberships() 
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn attempt_monitoring_notice_is_localized_for_en_pt_th_via_header_and_query() {
+    let (app, _store) = setup_app_with_store().await;
+
+    let (st, study) = call(
+        &app,
+        "POST",
+        "/studies",
+        "owner-lang",
+        Some(json!({"title":"Notice localization"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let study_id = study["id"].as_str().unwrap();
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_id}/questions"),
+        "owner-lang",
+        Some(json!({
+            "language": "en",
+            "prompt": "What is 2 + 2?",
+            "alternatives": [{"id":"a","text":"4"},{"id":"b","text":"5"}],
+            "correct_id": "a",
+            "explanation": "Two plus two equals four."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, published) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_id}/publication"),
+        "owner-lang",
+        Some(json!({"tags":["math"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let quiz_id = published["id"].as_str().unwrap();
+
+    async fn call_lang(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        uid: &str,
+        accept_lang: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-uuid", uid);
+        if let Some(lang) = accept_lang {
+            req = req.header("accept-language", lang);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(json!({})))
+    }
+
+    let en_expected = "Observable browser focus and visibility events are recorded during active attempts without automated cheating verdicts.";
+    let pt_expected = "Eventos observáveis de foco e visibilidade do navegador são registrados durante tentativas ativas, sem veredictos automáticos de fraude.";
+    let th_expected = "ระบบจะบันทึกเหตุการณ์โฟกัสและการมองเห็นของเบราว์เซอร์ระหว่างทำแบบทดสอบโดยไม่มีการตัดสินทุจริตอัตโนมัติ";
+
+    let (st, started_pt) = call_lang(
+        &app,
+        "POST",
+        &format!("/quizzes/{quiz_id}/attempts"),
+        "learner-lang",
+        Some("pt-BR,pt;q=0.9,en;q=0.8"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(started_pt["monitoring_notice"], pt_expected);
+    let attempt_id = started_pt["id"].as_str().unwrap();
+
+    let (st, get_default) = call_lang(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}"),
+        "learner-lang",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get_default["monitoring_notice"], en_expected);
+
+    let (st, get_th_header) = call_lang(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}"),
+        "learner-lang",
+        Some("th-TH,th;q=0.9"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get_th_header["monitoring_notice"], th_expected);
+
+    let (st, get_pt_query_override) = call_lang(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}?lang=pt"),
+        "learner-lang",
+        Some("en-US"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get_pt_query_override["monitoring_notice"], pt_expected);
+
+    let (st, get_th_query) = call_lang(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}?lang=th"),
+        "learner-lang",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get_th_query["monitoring_notice"], th_expected);
+
+    let (st, get_fallback) = call_lang(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}"),
+        "learner-lang",
+        Some("fr-FR"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(get_fallback["monitoring_notice"], en_expected);
+}

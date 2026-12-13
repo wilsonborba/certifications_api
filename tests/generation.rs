@@ -323,6 +323,7 @@ impl CortexClient for MockCortex {
                 output_error: None,
                 questions: vec![GeneratedQuestion {
                     visual_refs: Vec::new(),
+                    visual_spec: None,
                     prompt,
                     alternatives: vec![
                         GeneratedAlternative {
@@ -373,6 +374,7 @@ impl CortexClient for MockCortex {
                     .iter()
                     .map(|q| GeneratedQuestion {
                         visual_refs: q.visual_refs.clone(),
+                        visual_spec: q.visual_spec.clone(),
                         prompt: q.prompt.replace("细胞", "").trim().to_string(),
                         alternatives: q.alternatives.clone(),
                         correct_id: q.correct_id.clone(),
@@ -2640,7 +2642,7 @@ impl CortexClient for VisualCortex {
                     "choice-1".into(),
                 )
             };
-            let questions=(0..req.count).map(|index|GeneratedQuestion{prompt:if candidate.is_some(){format!("Which category has the largest revenue in this source snapshot? Item {}",index+1)}else{format!("How many sides has a triangle? Item {}",index+1)},alternatives:options.clone(),correct_id:correct.clone(),explanation:"The original selected source supplies the values.".into(),source_id:source.clone(),citation_ref:"selected source rows".into(),visual_refs:if self.invent_reference{vec!["cert-visual-v1:invented".into()]}else{reference.clone().into_iter().collect()}}).collect();
+            let questions=(0..req.count).map(|index|GeneratedQuestion{prompt:if candidate.is_some(){format!("Which category has the largest revenue in this source snapshot? Item {}",index+1)}else{format!("How many sides has a triangle? Item {}",index+1)},alternatives:options.clone(),correct_id:correct.clone(),explanation:"The original selected source supplies the values.".into(),source_id:source.clone(),citation_ref:"selected source rows".into(),visual_refs:if self.invent_reference{vec!["cert-visual-v1:invented".into()]}else{reference.clone().into_iter().collect()},visual_spec:None}).collect();
             if let Some((report, revoke)) = &self.report_change {
                 if *revoke {
                     report.accessible.store(false, Ordering::SeqCst);
@@ -3308,5 +3310,437 @@ async fn report_revoke_or_material_meaning_change_during_cortex_prevents_png_per
                 .unwrap(),
             0
         );
+    }
+}
+
+struct VisualSpecStubCortex {
+    questions: Vec<GeneratedQuestion>,
+    mutate_on_correction: bool,
+}
+
+impl CortexClient for VisualSpecStubCortex {
+    fn is_configured(&self) -> bool {
+        true
+    }
+    fn generate_questions<'a>(
+        &'a self,
+        req: &'a GenerationRequest,
+    ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
+        Box::pin(async move {
+            let sid = req.source_ids[0].clone();
+            let questions = self
+                .questions
+                .iter()
+                .cloned()
+                .map(|mut q| {
+                    q.source_id = sid.clone();
+                    q
+                })
+                .collect();
+            Ok(GenerationResult {
+                output_error: None,
+                questions,
+                session_id: "vs-session".into(),
+                output_id: "vs-output".into(),
+                status: "done".into(),
+            })
+        })
+    }
+    fn correct_language<'a>(
+        &'a self,
+        _owner_id: &'a str,
+        _language: &'a str,
+        questions: &'a [GeneratedQuestion],
+    ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
+        Box::pin(async move {
+            let corrected = questions
+                .iter()
+                .cloned()
+                .map(|mut q| {
+                    q.prompt = q.prompt.replace("细胞", "").trim().to_string();
+                    if self.mutate_on_correction
+                        && let Some(spec) = q.visual_spec.as_mut()
+                    {
+                        spec["rows"][0]["revenue"] = json!(999999);
+                    }
+                    q
+                })
+                .collect();
+            Ok(GenerationResult {
+                output_error: None,
+                questions: corrected,
+                session_id: "vs-corr-session".into(),
+                output_id: "vs-corr-output".into(),
+                status: "done".into(),
+            })
+        })
+    }
+    fn fetch_timing_averages<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, CoreResult<Vec<certifications_api::dal::cortex::TimingAverage>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+async fn create_study_with_source(
+    app: &Router,
+    _store: &Store,
+    user: &str,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> String {
+    let (st, study) = call(
+        app,
+        "POST",
+        "/studies",
+        Some(user),
+        Some(json!({"title":"Visual Spec Study"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{study}");
+    let study_id = study["id"].as_str().unwrap().to_string();
+    let (st, upload) = call_multipart_source(
+        app,
+        &format!("/studies/{study_id}/sources"),
+        user,
+        "vs-boundary",
+        filename,
+        mime,
+        bytes,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{upload}");
+    study_id
+}
+
+#[tokio::test]
+async fn generated_visual_spec_persists_degrades_gracefully_and_reaches_preview_attempt_and_results()
+{
+    let mut store = Store::fixture().await;
+    let valid_spec = json!({
+        "visual": "hbar",
+        "title": "Quarterly revenue by region",
+        "fields": [
+            {"name": "region", "label": "Region", "type": "string", "role": "dimension"},
+            {"name": "revenue", "label": "Revenue", "type": "float", "role": "measure", "unit": "USD"}
+        ],
+        "rows": [
+            {"region": "North", "revenue": "$120,000"},
+            {"region": "South", "revenue": "R$ 5,400.50"}
+        ],
+        "mapping": {"category": ["region"], "value": ["revenue"]}
+    });
+    let invalid_ungrounded_spec = json!({
+        "visual": "bar",
+        "title": "Fabricated numbers",
+        "fields": [
+            {"name": "region", "label": "Region", "type": "string", "role": "dimension"},
+            {"name": "revenue", "label": "Revenue", "type": "float", "role": "measure"}
+        ],
+        "rows": [
+            {"region": "North", "revenue": 999999},
+            {"region": "South", "revenue": 888888}
+        ],
+        "mapping": {"category": ["region"], "value": ["revenue"]}
+    });
+    store.cortex = Arc::new(VisualSpecStubCortex {
+        questions: vec![
+            GeneratedQuestion {
+                prompt: "Which region has higher revenue?".into(),
+                alternatives: vec![
+                    GeneratedAlternative {
+                        id: "a".into(),
+                        text: "North".into(),
+                    },
+                    GeneratedAlternative {
+                        id: "b".into(),
+                        text: "South".into(),
+                    },
+                ],
+                correct_id: "a".into(),
+                explanation: "North recorded $120,000.".into(),
+                source_id: String::new(),
+                citation_ref: "Metrics table".into(),
+                visual_refs: Vec::new(),
+                visual_spec: Some(valid_spec),
+            },
+            GeneratedQuestion {
+                prompt: "What was the North precision rate?".into(),
+                alternatives: vec![
+                    GeneratedAlternative {
+                        id: "a".into(),
+                        text: "98.5%".into(),
+                    },
+                    GeneratedAlternative {
+                        id: "b".into(),
+                        text: "50.0%".into(),
+                    },
+                ],
+                correct_id: "a".into(),
+                explanation: "North precision was 98.5%.".into(),
+                source_id: String::new(),
+                citation_ref: "Metrics table".into(),
+                visual_refs: Vec::new(),
+                visual_spec: Some(invalid_ungrounded_spec),
+            },
+        ],
+        mutate_on_correction: false,
+    });
+    publish_question_schema(&store).await;
+    let app = presentation::router(App {
+        store: store.clone(),
+        settings: test_settings(),
+        quotas: QuotaCache::default(),
+        signatures: Default::default(),
+    });
+    let study_id = create_study_with_source(
+        &app,
+        &store,
+        "u1",
+        "metrics.md",
+        "text/markdown",
+        b"# Quarterly Report\n\nNorth revenue was $120,000 with 98.5% precision. South revenue was R$ 5,400.50.",
+    )
+    .await;
+
+    let (st, job) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_id}/generations"),
+        Some("u1"),
+        Some(json!({"language":"en","count":2,"idempotency_key":"vs-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{job}");
+    let job_id = job["id"].as_str().unwrap();
+    let done = generations::process_job(&store, &visual_caller(), job_id)
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.saved_count, 2);
+
+    let spec_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM question_version_visual_specs")
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        spec_rows, 1,
+        "valid spec persisted and ungrounded spec degraded cleanly"
+    );
+
+    // 1. Preview exposes visual_spec on Q1 and omits it on Q2 without leaking answers.
+    let (st, preview) = call(
+        &app,
+        "GET",
+        &format!("/studies/{study_id}/questions?view=preview"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    let items = preview["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["visual_spec"]["visual"], "hbar");
+    assert_eq!(items[0]["visual_spec"]["rows"][0]["revenue"], 120000.0);
+    assert_eq!(items[0]["visual_spec"]["rows"][1]["revenue"], 5400.5);
+    assert!(items[0].get("correct_id").is_none());
+    assert!(items[1].get("visual_spec").is_none());
+
+    // 2. Reveal + AuthorQuestion GET + PATCH edit preserves visual_spec on new version.
+    let q1_id = items[0]["id"].as_str().unwrap();
+    let q1_vid = items[0]["version_id"].as_str().unwrap();
+    let (st, revealed) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_id}/questions/{q1_id}/answer-reveal"),
+        Some("u1"),
+        Some(json!({"expected_version_id":q1_vid,"acknowledge_practice_only":true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{revealed}");
+    assert_eq!(revealed["visual_spec"]["visual"], "hbar");
+    let (st, full_q1) = call(
+        &app,
+        "GET",
+        &format!("/studies/{study_id}/questions/{q1_id}"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(full_q1["visual_spec"]["rows"][0]["revenue"], 120000.0);
+    let (st, edited) = call(
+        &app,
+        "PATCH",
+        &format!("/studies/{study_id}/questions/{q1_id}"),
+        Some("u1"),
+        Some(json!({
+            "expected_version_id": q1_vid,
+            "prompt": "Which region reported higher quarterly revenue?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{edited}");
+    assert_eq!(edited["visual_spec"]["visual"], "hbar");
+
+    // 3. Finalize, take attempt (TakingQuestion), submit, and review (ReviewedQuestion).
+    let quiz_id = done.quiz_id.unwrap();
+    let active_vid: String =
+        sqlx::query_scalar("SELECT active_version_id FROM quizzes WHERE id = $1")
+            .bind(&quiz_id)
+            .fetch_one(&store.db)
+            .await
+            .unwrap();
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_id}/finalization"),
+        Some("u1"),
+        Some(json!({"expected_quiz_version_id": active_vid})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, attempt) = call(
+        &app,
+        "POST",
+        &format!("/quizzes/{quiz_id}/attempts"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{attempt}");
+    let attempt_id = attempt["id"].as_str().unwrap();
+    assert_eq!(attempt["questions"][0]["visual_spec"]["visual"], "hbar");
+    assert_eq!(
+        attempt["questions"][0]["visual_spec"]["rows"][0]["revenue"],
+        120000.0
+    );
+    assert!(attempt["questions"][0].get("correct_id").is_none());
+    assert!(attempt["questions"][1].get("visual_spec").is_none());
+
+    let (st, fetched_attempt) = call(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        fetched_attempt["questions"][0]["visual_spec"]["visual"],
+        "hbar"
+    );
+
+    let (st, submitted) = call(
+        &app,
+        "POST",
+        &format!("/attempts/{attempt_id}/submit"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{submitted}");
+    assert_eq!(submitted["questions"][0]["visual_spec"]["visual"], "hbar");
+    assert!(submitted["questions"][1].get("visual_spec").is_none());
+
+    let (st, results) = call(
+        &app,
+        "GET",
+        &format!("/attempts/{attempt_id}/results"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(results["questions"][0]["visual_spec"]["visual"], "hbar");
+    assert_eq!(
+        results["questions"][0]["visual_spec"]["rows"][1]["revenue"],
+        5400.5
+    );
+    assert!(results["questions"][1].get("visual_spec").is_none());
+}
+
+#[tokio::test]
+async fn language_correction_enforces_visual_spec_invariance() {
+    for mutate in [true, false] {
+        let mut store = Store::fixture().await;
+        let spec = json!({
+            "visual": "bar",
+            "title": "Quarterly revenue",
+            "fields": [
+                {"name": "region", "label": "Region", "type": "string", "role": "dimension"},
+                {"name": "revenue", "label": "Revenue", "type": "float", "role": "measure"}
+            ],
+            "rows": [
+                {"region": "North", "revenue": 120000},
+                {"region": "South", "revenue": 5400.5}
+            ],
+            "mapping": {"category": ["region"], "value": ["revenue"]}
+        });
+        store.cortex = Arc::new(VisualSpecStubCortex {
+            questions: vec![GeneratedQuestion {
+                prompt: "Which region has higher revenue 细胞?".into(),
+                alternatives: vec![
+                    GeneratedAlternative {
+                        id: "a".into(),
+                        text: "North".into(),
+                    },
+                    GeneratedAlternative {
+                        id: "b".into(),
+                        text: "South".into(),
+                    },
+                ],
+                correct_id: "a".into(),
+                explanation: "North is higher.".into(),
+                source_id: String::new(),
+                citation_ref: "Line 1".into(),
+                visual_refs: Vec::new(),
+                visual_spec: Some(spec),
+            }],
+            mutate_on_correction: mutate,
+        });
+        publish_question_schema(&store).await;
+        let app = presentation::router(App {
+            store: store.clone(),
+            settings: test_settings(),
+            quotas: QuotaCache::default(),
+            signatures: Default::default(),
+        });
+        let study_id = create_study_with_source(
+            &app,
+            &store,
+            "u1",
+            "metrics.txt",
+            "text/plain",
+            b"North 120000 South 5400.5",
+        )
+        .await;
+        let (st, job) = call(
+            &app,
+            "POST",
+            &format!("/studies/{study_id}/generations"),
+            Some("u1"),
+            Some(json!({"language":"en","count":1,"idempotency_key":format!("corr-{mutate}")})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let job_id = job["id"].as_str().unwrap();
+        let outcome = generations::process_job(&store, &visual_caller(), job_id).await;
+        if mutate {
+            let err = outcome.unwrap_err();
+            assert!(err.1.starts_with("invalid_cortex_output"), "{err:?}");
+        } else {
+            let done = outcome.unwrap();
+            assert_eq!(done.status, "completed");
+            let spec_rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM question_version_visual_specs")
+                    .fetch_one(&store.db)
+                    .await
+                    .unwrap();
+            assert_eq!(spec_rows, 1);
+        }
     }
 }
