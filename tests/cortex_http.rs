@@ -114,15 +114,16 @@ async fn uploads_selected_bytes_then_uses_the_exact_temporary_sync_chat_contract
             "memory_topic":null, "thinking":false, "persona_id":null, "temporary":true
         })
     );
-    assert!(chat["text"].as_str().unwrap().contains("p1:0-3"));
+    let prompt = chat["text"].as_str().unwrap();
+    assert!(prompt.contains("p1:0-3"));
     assert!(
-        chat["text"]
-            .as_str()
-            .unwrap()
-            .contains("cert-visual-v1:offered")
+        !prompt.contains("cert-visual-v1:offered"),
+        "legacy internal candidate hashes must not be injected into generation_prompt"
     );
-    assert!(chat["text"].as_str().unwrap().contains("visual_refs"));
-    assert!(chat["text"].as_str().unwrap().contains("visual_spec"));
+    assert!(prompt.contains("NEVER an internal ID or hash"));
+    assert!(prompt.contains("Concrete visual_spec example:"));
+    assert!(prompt.contains("\"visual\":\"hbar\""));
+    assert!(prompt.contains("visual_spec"));
     for visual_type in [
         "bar",
         "hbar",
@@ -136,7 +137,7 @@ async fn uploads_selected_bytes_then_uses_the_exact_temporary_sync_chat_contract
         "flowchart",
     ] {
         assert!(
-            chat["text"].as_str().unwrap().contains(visual_type),
+            prompt.contains(visual_type),
             "generation prompt missing visual type {visual_type}"
         );
     }

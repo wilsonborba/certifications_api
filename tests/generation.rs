@@ -3744,3 +3744,230 @@ async fn language_correction_enforces_visual_spec_invariance() {
         }
     }
 }
+
+#[tokio::test]
+async fn omitted_visual_spec_synthesizes_from_csv_and_multi_table_markdown_and_sanitizes_internal_citations()
+{
+    let mut store = Store::fixture().await;
+    let leaked_hash =
+        "cert-visual-v1:fcabb5a5b42f7572f40c20fd84efa1d00aeb7b3245393e1b8b51d9c066723082";
+
+    struct MultiSourceOmittedSpecCortex {
+        leaked_hash: String,
+    }
+    impl CortexClient for MultiSourceOmittedSpecCortex {
+        fn is_configured(&self) -> bool {
+            true
+        }
+        fn generate_questions<'a>(
+            &'a self,
+            req: &'a GenerationRequest,
+        ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
+            Box::pin(async move {
+                let csv_sid = req
+                    .sources
+                    .iter()
+                    .find(|s| s.filename.ends_with(".csv"))
+                    .unwrap()
+                    .source_id
+                    .clone();
+                let md_sid = req
+                    .sources
+                    .iter()
+                    .find(|s| s.filename.ends_with(".md"))
+                    .unwrap()
+                    .source_id
+                    .clone();
+                Ok(GenerationResult {
+                    output_error: None,
+                    questions: vec![
+                        GeneratedQuestion {
+                            prompt: "Qual foi o mês com a maior receita em mil reais conforme os dados fornecidos?".into(),
+                            alternatives: vec![
+                                GeneratedAlternative { id: "a".into(), text: "Janeiro".into() },
+                                GeneratedAlternative { id: "b".into(), text: "Junho".into() },
+                            ],
+                            correct_id: "b".into(),
+                            explanation: "Junho alcançou 190 mil reais.".into(),
+                            source_id: csv_sid,
+                            citation_ref: self.leaked_hash.clone(),
+                            visual_refs: Vec::new(),
+                            visual_spec: None,
+                        },
+                        GeneratedQuestion {
+                            prompt: "Qual canal apresentou o maior SLA na tabela de atendimento?".into(),
+                            alternatives: vec![
+                                GeneratedAlternative { id: "a".into(), text: "Chat".into() },
+                                GeneratedAlternative { id: "b".into(), text: "Telefone".into() },
+                            ],
+                            correct_id: "a".into(),
+                            explanation: "Chat registrou 98.5%.".into(),
+                            source_id: md_sid,
+                            citation_ref: self.leaked_hash.clone(),
+                            visual_refs: Vec::new(),
+                            visual_spec: None,
+                        },
+                    ],
+                    session_id: "fallback-s".into(),
+                    output_id: "fallback-o".into(),
+                    status: "done".into(),
+                })
+            })
+        }
+        fn correct_language<'a>(
+            &'a self,
+            _owner_id: &'a str,
+            _language: &'a str,
+            _questions: &'a [GeneratedQuestion],
+        ) -> BoxFuture<'a, CoreResult<GenerationResult>> {
+            Box::pin(async { Err(certifications_api::core::Error::unavailable()) })
+        }
+        fn fetch_timing_averages<'a>(
+            &'a self,
+        ) -> BoxFuture<'a, CoreResult<Vec<certifications_api::dal::cortex::TimingAverage>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    store.cortex = Arc::new(MultiSourceOmittedSpecCortex {
+        leaked_hash: leaked_hash.into(),
+    });
+    publish_question_schema(&store).await;
+    let app = presentation::router(App {
+        store: store.clone(),
+        settings: test_settings(),
+        quotas: QuotaCache::default(),
+        signatures: Default::default(),
+    });
+
+    let (st, study) = call(
+        &app,
+        "POST",
+        "/studies",
+        Some("u1"),
+        Some(json!({"title":"Indicadores Reais"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let study_id = study["id"].as_str().unwrap();
+
+    let csv_bytes = b"M\xc3\xaas,Receita (R$ mil),Clientes,Margem (%)\nJaneiro,120,450,22.5%\nFevereiro,135,480,23.1%\nMar\xc3\xa7o,150,510,24.0%\nAbril,142,495,22.8%\nMaio,168,540,25.4%\nJunho,190,600,26.2%\n";
+    let md_bytes = b"# Desempenho Regional\n\n## Receita por Regi\xc3\xa3o\n\n| Regi\xc3\xa3o | Receita (R$ mil) |\n| --- | ---: |\n| Norte | 120 |\n| Sul | 240 |\n\n## SLA por Canal\n\n| Canal | SLA (%) |\n| --- | ---: |\n| Chat | 98.5% |\n| Email | 94.0% |\n| Telefone | 91.2% |\n";
+
+    let (st, _) = call_multipart_source(
+        &app,
+        &format!("/studies/{study_id}/sources"),
+        "u1",
+        "b-csv",
+        "indicadores_mensais.csv",
+        "text/csv",
+        csv_bytes,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = call_multipart_source(
+        &app,
+        &format!("/studies/{study_id}/sources"),
+        "u1",
+        "b-md",
+        "desempenho_regional.md",
+        "text/markdown",
+        md_bytes,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, job) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_id}/generations"),
+        Some("u1"),
+        Some(json!({"language":"pt-BR","count":2,"idempotency_key":"fallback-synth-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let done = generations::process_job(&store, &visual_caller(), job["id"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.saved_count, 2);
+
+    let (st, preview) = call(
+        &app,
+        "GET",
+        &format!("/studies/{study_id}/questions?view=preview"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let items = preview["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["visual_spec"]["visual"], "line");
+    assert_eq!(items[0]["visual_spec"]["rows"].as_array().unwrap().len(), 6);
+    assert_eq!(items[1]["visual_spec"]["visual"], "hbar");
+    assert_eq!(items[1]["visual_spec"]["title"], "SLA por Canal");
+    assert_eq!(items[1]["visual_spec"]["rows"].as_array().unwrap().len(), 3);
+
+    // Finalize, take, submit, and verify Review Results have visual_spec and sanitized citations.
+    let quiz_id = done.quiz_id.unwrap();
+    let active_vid: String =
+        sqlx::query_scalar("SELECT active_version_id FROM quizzes WHERE id = $1")
+            .bind(&quiz_id)
+            .fetch_one(&store.db)
+            .await
+            .unwrap();
+    let (st, _) = call(
+        &app,
+        "POST",
+        &format!("/studies/{study_id}/finalization"),
+        Some("u1"),
+        Some(json!({"expected_quiz_version_id": active_vid})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, attempt) = call(
+        &app,
+        "POST",
+        &format!("/quizzes/{quiz_id}/attempts"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(attempt["questions"][0]["visual_spec"]["visual"], "line");
+    assert_eq!(attempt["questions"][1]["visual_spec"]["visual"], "hbar");
+
+    let attempt_id = attempt["id"].as_str().unwrap();
+    let (st, results) = call(
+        &app,
+        "POST",
+        &format!("/attempts/{attempt_id}/submit"),
+        Some("u1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(results["questions"][0]["visual_spec"]["visual"], "line");
+    assert_eq!(results["questions"][1]["visual_spec"]["visual"], "hbar");
+    assert_eq!(
+        results["questions"][0]["citation_ref"],
+        "indicadores_mensais.csv"
+    );
+    assert_eq!(
+        results["questions"][1]["citation_ref"],
+        "desempenho_regional.md"
+    );
+    let stored_citations: Vec<String> =
+        sqlx::query_scalar("SELECT page_or_offset FROM question_citations")
+            .fetch_all(&store.db)
+            .await
+            .unwrap();
+    assert!(
+        stored_citations
+            .iter()
+            .all(|c| !c.contains("cert-visual-")),
+        "internal visual hash must never persist in question_citations: {stored_citations:?}"
+    );
+}

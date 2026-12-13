@@ -1,6 +1,8 @@
+use super::{GroundedSource, SourceField};
 use crate::core::{Error, Result};
 use serde_json::{Map, Number, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_VISUAL_SPEC_BYTES: usize = 16 * 1024;
 pub const MAX_SPEC_TITLE_CHARS: usize = 120;
@@ -1034,4 +1036,613 @@ pub(crate) async fn copy_visual_spec_in_tx(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Replaces leaked internal visual reference IDs (such as `cert-visual-v1:<hex>`)
+/// with a human-readable source label so internal hashes never reach learners.
+pub fn sanitize_citation_ref(raw: &str, fallback_label: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || lower.starts_with("cert-visual-")
+        || lower.contains("cert-visual-v1:")
+    {
+        let fallback = fallback_label.trim();
+        if fallback.is_empty() {
+            "Source data".to_string()
+        } else {
+            fallback.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn fold_search_text(input: &str) -> String {
+    input
+        .nfkd()
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn tokenize_folded(input: &str) -> Vec<String> {
+    fold_search_text(input)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn slugify_field_name(raw: &str, index: usize, used: &mut BTreeSet<String>) -> String {
+    let folded = fold_search_text(raw);
+    let mut slug = String::new();
+    let mut prev_underscore = false;
+    for ch in folded.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            prev_underscore = false;
+        } else if !prev_underscore && !slug.is_empty() {
+            slug.push('_');
+            prev_underscore = true;
+        }
+    }
+    let slug = slug.trim_matches('_').to_string();
+    let mut base = if slug.is_empty() || is_answer_key_field(&slug) {
+        format!("col_{}", index + 1)
+    } else {
+        slug.chars().take(48).collect()
+    };
+    if !used.insert(base.clone()) {
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if used.insert(candidate.clone()) {
+                base = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    base
+}
+
+fn extract_parenthesized_unit(label: &str) -> Option<String> {
+    let start = label.rfind('(')?;
+    let end = label[start + 1..].find(')')? + start + 1;
+    let inner = label[start + 1..end].trim();
+    valid_bounded_text(inner, MAX_SPEC_UNIT_CHARS)
+        .filter(|u| !contains_url(u) && !contains_answer_leak_text(u))
+}
+
+fn infer_spec_field(
+    field: &SourceField,
+    rows: &[Value],
+    slug: String,
+) -> SpecField {
+    let is_numeric_role = field.role == "measure"
+        && matches!(
+            field.field_type.as_str(),
+            "float" | "integer" | "number" | "percent"
+        );
+    let unit = field
+        .unit
+        .as_deref()
+        .and_then(|u| valid_bounded_text(u, MAX_SPEC_UNIT_CHARS))
+        .filter(|u| !contains_url(u) && !contains_answer_leak_text(u))
+        .or_else(|| extract_parenthesized_unit(&field.label));
+
+    let field_type = if is_numeric_role {
+        let is_percent = field.field_type == "percent"
+            || unit.as_deref() == Some("%")
+            || field.label.contains('%');
+        if is_percent {
+            "percent".to_string()
+        } else if field.field_type == "integer"
+            || rows.iter().all(|row| {
+                row.get(&field.name)
+                    .and_then(Value::as_f64)
+                    .is_some_and(|n| (n - n.round()).abs() < 1e-9 && n.abs() <= 9_007_199_254_740_991.0)
+            })
+        {
+            "integer".to_string()
+        } else {
+            "float".to_string()
+        }
+    } else if matches!(field.field_type.as_str(), "date" | "datetime") {
+        field.field_type.clone()
+    } else {
+        "string".to_string()
+    };
+
+    let role = if is_numeric_role {
+        "measure".to_string()
+    } else {
+        "dimension".to_string()
+    };
+
+    SpecField {
+        name: slug,
+        label: field.label.trim().chars().take(MAX_SPEC_FIELD_LABEL_CHARS).collect(),
+        field_type,
+        role,
+        unit,
+    }
+}
+
+fn is_temporal_dimension(field: &SourceField, rows: &[Value]) -> bool {
+    if matches!(field.field_type.as_str(), "date" | "datetime") {
+        return true;
+    }
+    let header_tokens = tokenize_folded(&format!("{} {}", field.name, field.label));
+    const HEADER_KEYWORDS: [&str; 22] = [
+        "month", "date", "year", "quarter", "week", "day", "period", "time", "hour",
+        "mes", "data", "ano", "trimestre", "semana", "dia", "periodo",
+        "เดือน", "วันที่", "ปี", "ไตรมาส", "สัปดาห์", "ช่วงเวลา",
+    ];
+    if header_tokens
+        .iter()
+        .any(|t| HEADER_KEYWORDS.contains(&t.as_str()))
+    {
+        return true;
+    }
+
+    const PERIOD_VALUES: &[&str] = &[
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        "january", "february", "march", "april", "june", "july", "august", "september",
+        "october", "november", "december",
+        "fev", "abr", "mai", "ago", "set", "out", "dez",
+        "janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho", "agosto",
+        "setembro", "outubro", "novembro", "dezembro",
+        "q1", "q2", "q3", "q4", "t1", "t2", "t3", "t4",
+    ];
+    let temporal_rows = rows
+        .iter()
+        .filter(|row| {
+            let Some(raw) = row.get(&field.name).and_then(Value::as_str) else {
+                return false;
+            };
+            let folded = fold_search_text(raw);
+            let trimmed = folded.trim();
+            if PERIOD_VALUES
+                .iter()
+                .any(|p| trimmed == *p || trimmed.starts_with(&format!("{p}/")) || trimmed.starts_with(&format!("{p} ")) || trimmed.starts_with(&format!("{p}-")))
+            {
+                return true;
+            }
+            // Match YYYY, YYYY-MM, or YYYY-MM-DD
+            let b = trimmed.as_bytes();
+            (b.len() == 4 && b.iter().all(u8::is_ascii_digit) && (trimmed.starts_with("19") || trimmed.starts_with("20")))
+                || (b.len() >= 7
+                    && b[..4].iter().all(u8::is_ascii_digit)
+                    && b[4] == b'-'
+                    && b[5..7].iter().all(u8::is_ascii_digit))
+        })
+        .count();
+    temporal_rows >= 2 && temporal_rows * 2 >= rows.len()
+}
+
+fn measure_prompt_score(field: &SourceField, prompt_tokens: &[String]) -> usize {
+    const STOP_WORDS: [&str; 18] = [
+        "de", "da", "do", "dos", "das", "em", "na", "no", "por", "para", "com",
+        "the", "of", "in", "by", "per", "for", "and",
+    ];
+    let field_tokens: BTreeSet<String> = tokenize_folded(&format!("{} {}", field.name, field.label))
+        .into_iter()
+        .filter(|t| t.chars().count() >= 3 && !STOP_WORDS.contains(&t.as_str()))
+        .collect();
+    if field_tokens.is_empty() {
+        return 0;
+    }
+    let prompt_set: BTreeSet<&str> = prompt_tokens.iter().map(String::as_str).collect();
+    field_tokens
+        .iter()
+        .filter(|tok| {
+            prompt_set.contains(tok.as_str())
+                || prompt_tokens
+                    .iter()
+                    .any(|pt| pt.len() >= 4 && tok.len() >= 4 && (pt.starts_with(tok.as_str()) || tok.starts_with(pt.as_str())))
+        })
+        .count()
+}
+
+fn measures_have_compatible_scale(
+    source: &GroundedSource,
+    measure_indices: &[usize],
+    spec_fields: &[SpecField],
+) -> bool {
+    if measure_indices.len() < 2 {
+        return true;
+    }
+    let first_unit = spec_fields[measure_indices[0]].unit.as_deref();
+    let first_is_pct = spec_fields[measure_indices[0]].field_type == "percent";
+    let mut max_vals = Vec::with_capacity(measure_indices.len());
+    for &idx in measure_indices {
+        if spec_fields[idx].unit.as_deref() != first_unit
+            || (spec_fields[idx].field_type == "percent") != first_is_pct
+        {
+            return false;
+        }
+        let field_name = &source.fields[idx].name;
+        let col_max = source
+            .rows
+            .iter()
+            .filter_map(|row| row.get(field_name).and_then(Value::as_f64))
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max);
+        if col_max > 0.0 {
+            max_vals.push(col_max);
+        }
+    }
+    if max_vals.len() < 2 {
+        return true;
+    }
+    let hi = max_vals.iter().copied().fold(0.0_f64, f64::max);
+    let lo = max_vals.iter().copied().fold(f64::INFINITY, f64::min);
+    lo > 0.0 && (hi / lo) <= 20.0
+}
+
+fn build_neutral_title(
+    source: &GroundedSource,
+    selected_fields: &[&SpecField],
+) -> String {
+    if let Some(ctx_title) = source
+        .context
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(|t| valid_bounded_text(t, MAX_SPEC_TITLE_CHARS))
+        && !contains_url(&ctx_title)
+        && !contains_answer_leak_text(&ctx_title)
+    {
+        return ctx_title;
+    }
+    let joined = selected_fields
+        .iter()
+        .map(|f| f.label.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let truncated: String = joined.chars().take(MAX_SPEC_TITLE_CHARS).collect();
+    if valid_bounded_text(&truncated, MAX_SPEC_TITLE_CHARS).is_some()
+        && !contains_url(&truncated)
+        && !contains_answer_leak_text(&truncated)
+    {
+        truncated
+    } else {
+        "Source data".to_string()
+    }
+}
+
+/// Deterministically synthesizes a grounded, answer-neutral `reports_view`
+/// `visual_spec` directly from a parsed `GroundedSource` when the model omits
+/// or fails `visual_spec`. The result always passes `validate_and_normalize_visual_spec`.
+pub fn synthesize_visual_spec_from_grounded_source(
+    source: &GroundedSource,
+    question_prompt: &str,
+    alternatives: &[String],
+) -> Option<Value> {
+    synthesize_visual_spec_from_grounded_source_with_text(source, question_prompt, alternatives, None)
+}
+
+pub fn synthesize_visual_spec_from_grounded_source_with_text(
+    source: &GroundedSource,
+    question_prompt: &str,
+    _alternatives: &[String],
+    source_text: Option<&str>,
+) -> Option<Value> {
+    if source.rows.is_empty()
+        || source.rows.len() > MAX_SPEC_ROWS
+        || !(2..=super::MAX_VISIBLE_FIELDS).contains(&source.fields.len())
+    {
+        return None;
+    }
+
+    let mut used_names = BTreeSet::new();
+    let spec_fields: Vec<SpecField> = source
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let slug = slugify_field_name(&field.name, i, &mut used_names);
+            infer_spec_field(field, &source.rows, slug)
+        })
+        .collect();
+
+    let project_rows = |selected_indices: &[usize]| -> Vec<Value> {
+        source
+            .rows
+            .iter()
+            .map(|row| {
+                let mut obj = Map::new();
+                for &idx in selected_indices {
+                    let orig_name = &source.fields[idx].name;
+                    let slug = &spec_fields[idx].name;
+                    if let Some(val) = row.get(orig_name) {
+                        obj.insert(slug.clone(), val.clone());
+                    }
+                }
+                Value::Object(obj)
+            })
+            .collect()
+    };
+
+    // 1. Directed relation table (source/target columns) -> layeredDag (or flowchart if cyclic)
+    let src_idx = source.fields.iter().position(|f| {
+        f.role == "edge_source"
+            || matches!(
+                fold_search_text(&f.name).as_str(),
+                "source" | "from" | "origem"
+            )
+    });
+    let tgt_idx = source.fields.iter().position(|f| {
+        f.role == "edge_target"
+            || matches!(
+                fold_search_text(&f.name).as_str(),
+                "target" | "to" | "destino"
+            )
+    });
+    if let (Some(si), Some(ti)) = (src_idx, tgt_idx)
+        && si != ti
+        && spec_fields[si].field_type == "string"
+        && spec_fields[ti].field_type == "string"
+    {
+        let label_idx = source.fields.iter().position(|f| {
+            (f.role == "label"
+                || matches!(
+                    fold_search_text(&f.name).as_str(),
+                    "relation" | "label" | "relacao" | "edge"
+                ))
+                && f.name != source.fields[si].name
+                && f.name != source.fields[ti].name
+        });
+        let mut indices = vec![si, ti];
+        let mut mapping = json!({
+            "source": [spec_fields[si].name],
+            "target": [spec_fields[ti].name],
+        });
+        if let Some(li) = label_idx
+            && spec_fields[li].field_type == "string"
+        {
+            indices.push(li);
+            mapping["label"] = json!([spec_fields[li].name]);
+        }
+        let chosen_fields: Vec<&SpecField> = indices.iter().map(|&i| &spec_fields[i]).collect();
+        let title = build_neutral_title(source, &chosen_fields);
+        let rows = project_rows(&indices);
+        for visual in ["layeredDag", "flowchart"] {
+            let candidate = json!({
+                "visual": visual,
+                "title": title,
+                "fields": chosen_fields.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+                "rows": rows,
+                "mapping": mapping,
+            });
+            if let Ok(valid) = validate_and_normalize_visual_spec(&candidate, source_text) {
+                return Some(valid);
+            }
+        }
+    }
+
+    if source.rows.len() < 2 {
+        return None;
+    }
+
+    let dim_indices: Vec<usize> = spec_fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.role == "dimension")
+        .map(|(i, _)| i)
+        .collect();
+    let measure_indices: Vec<usize> = spec_fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.role == "measure")
+        .map(|(i, _)| i)
+        .collect();
+
+    // 2. Single dimension + 1..=4 numeric measures
+    if dim_indices.len() == 1 && !measure_indices.is_empty() {
+        let dim_i = dim_indices[0];
+        let temporal = is_temporal_dimension(&source.fields[dim_i], &source.rows);
+
+        if measure_indices.len() == 1 {
+            let m_i = measure_indices[0];
+            let indices = vec![dim_i, m_i];
+            let chosen_fields: Vec<&SpecField> = indices.iter().map(|&i| &spec_fields[i]).collect();
+            let title = build_neutral_title(source, &chosen_fields);
+            let (visual, mapping) = if temporal {
+                (
+                    "line",
+                    json!({"x": [spec_fields[dim_i].name], "values": [spec_fields[m_i].name]}),
+                )
+            } else {
+                (
+                    "hbar",
+                    json!({"category": [spec_fields[dim_i].name], "value": [spec_fields[m_i].name]}),
+                )
+            };
+            let candidate = json!({
+                "visual": visual,
+                "title": title,
+                "fields": chosen_fields.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+                "rows": project_rows(&indices),
+                "mapping": mapping,
+            });
+            if let Ok(valid) = validate_and_normalize_visual_spec(&candidate, source_text) {
+                return Some(valid);
+            }
+        } else {
+            // Multiple measures: check if prompt unambiguously targets one measure.
+            let prompt_tokens = tokenize_folded(question_prompt);
+            let scores: Vec<(usize, usize)> = measure_indices
+                .iter()
+                .map(|&idx| (idx, measure_prompt_score(&source.fields[idx], &prompt_tokens)))
+                .collect();
+            let max_score = scores.iter().map(|(_, s)| *s).max().unwrap_or(0);
+            let best_matches: Vec<usize> = scores
+                .iter()
+                .filter(|(_, s)| *s == max_score && *s > 0)
+                .map(|(idx, _)| *idx)
+                .collect();
+
+            if best_matches.len() == 1 {
+                let m_i = best_matches[0];
+                let indices = vec![dim_i, m_i];
+                let chosen_fields: Vec<&SpecField> =
+                    indices.iter().map(|&i| &spec_fields[i]).collect();
+                let title = build_neutral_title(source, &chosen_fields);
+                let (visual, mapping) = if temporal {
+                    (
+                        "line",
+                        json!({"x": [spec_fields[dim_i].name], "values": [spec_fields[m_i].name]}),
+                    )
+                } else {
+                    (
+                        "hbar",
+                        json!({"category": [spec_fields[dim_i].name], "value": [spec_fields[m_i].name]}),
+                    )
+                };
+                let candidate = json!({
+                    "visual": visual,
+                    "title": title,
+                    "fields": chosen_fields.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+                    "rows": project_rows(&indices),
+                    "mapping": mapping,
+                });
+                if let Ok(valid) = validate_and_normalize_visual_spec(&candidate, source_text) {
+                    return Some(valid);
+                }
+            }
+
+            if measure_indices.len() <= 3
+                && measures_have_compatible_scale(source, &measure_indices, &spec_fields)
+            {
+                let mut indices = vec![dim_i];
+                indices.extend_from_slice(&measure_indices);
+                let chosen_fields: Vec<&SpecField> =
+                    indices.iter().map(|&i| &spec_fields[i]).collect();
+                let title = build_neutral_title(source, &chosen_fields);
+                let measure_names: Vec<String> = measure_indices
+                    .iter()
+                    .map(|&i| spec_fields[i].name.clone())
+                    .collect();
+                let candidate = json!({
+                    "visual": "groupedBar",
+                    "title": title,
+                    "fields": chosen_fields.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+                    "rows": project_rows(&indices),
+                    "mapping": {"category": [spec_fields[dim_i].name], "values": measure_names},
+                });
+                if let Ok(valid) = validate_and_normalize_visual_spec(&candidate, source_text) {
+                    return Some(valid);
+                }
+            }
+        }
+    }
+
+    // 3. Fallback for multi-column, mixed-unit, or non-numeric bounded tables: table
+    let all_indices: Vec<usize> = (0..spec_fields.len()).collect();
+    let chosen_fields: Vec<&SpecField> = spec_fields.iter().collect();
+    let title = build_neutral_title(source, &chosen_fields);
+    let col_names: Vec<String> = spec_fields.iter().map(|f| f.name.clone()).collect();
+    let candidate = json!({
+        "visual": "table",
+        "title": title,
+        "fields": chosen_fields.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+        "rows": project_rows(&all_indices),
+        "mapping": {"columns": col_names},
+    });
+    validate_and_normalize_visual_spec(&candidate, source_text).ok()
+}
+
+fn score_grounded_source_for_question(
+    source: &GroundedSource,
+    question_prompt: &str,
+    citation_ref: &str,
+    alternatives: &[String],
+) -> usize {
+    let query_tokens: BTreeSet<String> = tokenize_folded(&format!("{question_prompt} {citation_ref}"))
+        .into_iter()
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+    let mut score = 0usize;
+
+    if let Some(title) = source.context.get("title").and_then(Value::as_str) {
+        for tok in tokenize_folded(title) {
+            if tok.chars().count() >= 3 && query_tokens.contains(&tok) {
+                score += 3;
+            }
+        }
+    }
+    for field in &source.fields {
+        for tok in tokenize_folded(&format!("{} {}", field.name, field.label)) {
+            if tok.chars().count() >= 3 && query_tokens.contains(&tok) {
+                score += 3;
+            }
+        }
+    }
+
+    let folded_alts: Vec<String> = alternatives
+        .iter()
+        .map(|a| fold_search_text(a).trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    let folded_prompt = fold_search_text(question_prompt);
+    for row in &source.rows {
+        let Some(obj) = row.as_object() else { continue };
+        for val in obj.values() {
+            if let Some(s) = val.as_str() {
+                let folded = fold_search_text(s);
+                let trimmed = folded.trim();
+                if trimmed.chars().count() >= 2 {
+                    if folded_alts
+                        .iter()
+                        .any(|alt| alt == trimmed || alt.contains(trimmed) || trimmed.contains(alt.as_str()))
+                    {
+                        score += 4;
+                    }
+                    if trimmed.chars().count() >= 3 && folded_prompt.contains(trimmed) {
+                        score += 2;
+                    }
+                }
+            }
+        }
+    }
+    score
+}
+
+/// Picks the best-matching `GroundedSource` table (when a source such as a
+/// Markdown document contains multiple tables) and synthesizes a validated
+/// `reports_view` `visual_spec`.
+pub fn synthesize_visual_spec_for_question(
+    sources: &[GroundedSource],
+    question_prompt: &str,
+    citation_ref: &str,
+    alternatives: &[String],
+    source_text: Option<&str>,
+) -> Option<Value> {
+    if sources.is_empty() {
+        return None;
+    }
+    let mut ranked: Vec<(usize, usize)> = sources
+        .iter()
+        .enumerate()
+        .map(|(idx, src)| {
+            (
+                idx,
+                score_grounded_source_for_question(src, question_prompt, citation_ref, alternatives),
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (idx, _) in ranked {
+        if let Some(spec) = synthesize_visual_spec_from_grounded_source_with_text(
+            &sources[idx],
+            question_prompt,
+            alternatives,
+            source_text,
+        ) {
+            return Some(spec);
+        }
+    }
+    None
 }
