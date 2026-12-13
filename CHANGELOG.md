@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.1] - 2026-12-13
+
+### Cortex `visual_spec` grounding and fallback reliability
+
+- Remove legacy `cert-visual-v1:<hex>` candidate hash dumps from `generation_prompt`, add one concrete compact `visual_spec` JSON example, require human-readable `citation_ref` values, and instruct the model to include `visual_spec` for numeric comparisons, tables, trends, distributions, shares, and directed relationships.
+- Add deterministic `GroundedSource -> visual_spec` synthesis (`synthesize_visual_spec_from_grounded_source` and multi-table `synthesize_visual_spec_for_question`) covering `layeredDag`/`flowchart`, `line` (temporal dimensions), `hbar` (categorical single-measure or prompt-targeted measure), `groupedBar` (compatible-scale multi-measure), and `table` (mixed-unit or multi-column), validated through `validate_and_normalize_visual_spec`.
+- Extend Markdown table parsing (`GroundedSource::all_from_table_text`) to extract multiple bounded tables per document with section headings and stripped Markdown bold/code wrappers.
+- Sanitize any leaked `cert-visual-` internal hash in `citation_ref` back to the human-readable source filename before persistence.
+
 ## [2.3.0] - 2026-12-13
 
 ### Model-selected deterministic question visuals
