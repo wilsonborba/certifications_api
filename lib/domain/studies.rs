@@ -30,6 +30,11 @@ pub struct StudySummary {
     pub expires_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub source_count: i64,
+    pub question_count: i64,
+    pub ai_question_count: i64,
+    pub creator_question_count: i64,
+    pub attempt_count: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -707,8 +712,14 @@ async fn load_owned_study(
         expires_at,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
+        source_count: 0,
+        question_count: 0,
+        ai_question_count: 0,
+        creator_question_count: 0,
+        attempt_count: 0,
     };
     crate::domain::lifecycle::attach(store, caller, std::slice::from_mut(&mut summary)).await?;
+    attach_summary_stats(store, caller, std::slice::from_mut(&mut summary)).await?;
     Ok(summary)
 }
 
@@ -778,6 +789,11 @@ pub async fn create_study(
         expires_at: Some(exp),
         created_at: ts,
         updated_at: ts,
+        source_count: 0,
+        question_count: 0,
+        ai_question_count: 0,
+        creator_question_count: 0,
+        attempt_count: 0,
     })
 }
 
@@ -1072,9 +1088,23 @@ fn push_study_history_filters(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        query
-            .push(" AND s.status = ")
-            .push_bind_text(status.to_string());
+        match status {
+            "draft" => {
+                query.push(
+                    " AND (s.status = 'draft' OR (q.id IS NOT NULL AND q.lifecycle_status = 'draft'))",
+                );
+            }
+            "active" => {
+                query.push(
+                    " AND s.status = 'active' AND q.id IS NOT NULL AND q.lifecycle_status = 'active'",
+                );
+            }
+            other => {
+                query
+                    .push(" AND s.status = ")
+                    .push_bind_text(other.to_string());
+            }
+        }
     }
     if let Some(quiz_id) = filter
         .quiz_id
@@ -1105,6 +1135,105 @@ fn push_study_history_filters(
             .push_bind_text(tag.to_string())
             .push(")");
     }
+}
+
+async fn attach_summary_stats(
+    store: &Store,
+    caller: &CallerIdentity,
+    items: &mut [StudySummary],
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    let mut source_query =
+        AnyQuery::new("SELECT study_id, COUNT(*) AS source_count FROM sources WHERE owner_id = ");
+    source_query
+        .push_bind_text(caller.user_id.clone())
+        .push(" AND status = 'ready' AND study_id IN (");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            source_query.push(",");
+        }
+        source_query.push_bind_text(item.id.clone());
+    }
+    source_query.push(") GROUP BY study_id");
+    let mut source_counts = std::collections::HashMap::<String, i64>::new();
+    for row in source_query.query().fetch_all(&store.db).await? {
+        source_counts.insert(row.try_get("study_id")?, row.try_get("source_count")?);
+    }
+
+    let quiz_ids: Vec<String> = items
+        .iter()
+        .map(|item| item.quiz_id.trim())
+        .filter(|id| !id.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    let mut question_counts = std::collections::HashMap::<String, (i64, i64, i64)>::new();
+    let mut attempt_counts = std::collections::HashMap::<String, i64>::new();
+    if !quiz_ids.is_empty() {
+        let mut q_query = AnyQuery::new(
+            "SELECT q.id AS quiz_id,
+                    COUNT(*) AS question_count,
+                    CAST(COALESCE(SUM(CASE WHEN qu.origin = 'generated_with_cortex' THEN 1 ELSE 0 END), 0) AS BIGINT) AS ai_question_count,
+                    CAST(COALESCE(SUM(CASE WHEN qu.origin <> 'generated_with_cortex' THEN 1 ELSE 0 END), 0) AS BIGINT) AS creator_question_count
+             FROM quizzes q
+             JOIN quiz_version_questions qvq ON qvq.quiz_version_id = q.active_version_id
+             JOIN question_versions qver ON qver.id = qvq.question_version_id
+             JOIN questions qu ON qu.id = qver.question_id
+             WHERE q.owner_id = ",
+        );
+        q_query
+            .push_bind_text(caller.user_id.clone())
+            .push(" AND q.active_version_id <> '' AND q.id IN (");
+        for (idx, quiz_id) in quiz_ids.iter().enumerate() {
+            if idx > 0 {
+                q_query.push(",");
+            }
+            q_query.push_bind_text(quiz_id.clone());
+        }
+        q_query.push(") GROUP BY q.id");
+        for row in q_query.query().fetch_all(&store.db).await? {
+            question_counts.insert(
+                row.try_get("quiz_id")?,
+                (
+                    row.try_get("question_count")?,
+                    row.try_get("ai_question_count")?,
+                    row.try_get("creator_question_count")?,
+                ),
+            );
+        }
+
+        let mut a_query =
+            AnyQuery::new("SELECT quiz_id, COUNT(*) AS attempt_count FROM attempts WHERE owner_id = ");
+        a_query
+            .push_bind_text(caller.user_id.clone())
+            .push(" AND quiz_id IN (");
+        for (idx, quiz_id) in quiz_ids.iter().enumerate() {
+            if idx > 0 {
+                a_query.push(",");
+            }
+            a_query.push_bind_text(quiz_id.clone());
+        }
+        a_query.push(") GROUP BY quiz_id");
+        for row in a_query.query().fetch_all(&store.db).await? {
+            attempt_counts.insert(row.try_get("quiz_id")?, row.try_get("attempt_count")?);
+        }
+    }
+
+    for item in items {
+        item.source_count = source_counts.get(&item.id).copied().unwrap_or(0);
+        if let Some(&(total_q, ai_q, creator_q)) = question_counts.get(&item.quiz_id) {
+            item.question_count = total_q;
+            item.ai_question_count = ai_q;
+            item.creator_question_count = creator_q;
+        }
+        item.attempt_count = attempt_counts.get(&item.quiz_id).copied().unwrap_or(0);
+    }
+    Ok(())
 }
 
 pub async fn list_studies(
@@ -1212,6 +1341,11 @@ pub async fn list_studies(
                 expires_at: row.try_get("expires_at")?,
                 created_at: row.try_get("created_at")?,
                 updated_at: row.try_get("updated_at")?,
+                source_count: 0,
+                question_count: 0,
+                ai_question_count: 0,
+                creator_question_count: 0,
+                attempt_count: 0,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1222,6 +1356,7 @@ pub async fn list_studies(
         item.latest_generation = latest.remove(&item.id);
     }
     crate::domain::lifecycle::attach(store, caller, &mut items).await?;
+    attach_summary_stats(store, caller, &mut items).await?;
     Ok(StudyHistoryPage {
         items,
         total,
