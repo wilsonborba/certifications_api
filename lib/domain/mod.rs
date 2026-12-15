@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod annotations;
 pub mod app_releases;
+pub mod apple_releases;
 pub mod attempts;
 pub mod auth;
 pub mod authoring;
