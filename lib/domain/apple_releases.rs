@@ -1,6 +1,6 @@
 //! Explicit operator release-source. No discovery, activation or runtime writes.
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Read, path::Path};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,15 +173,21 @@ impl AppleReleaseSource {
         }
     }
     pub fn read(path: &Path) -> Self {
-        let Ok(metadata) = path.symlink_metadata() else {
+        let Ok(file) = std::fs::File::open(path) else {
+            return Self::Invalid;
+        };
+        let Ok(metadata) = file.metadata() else {
             return Self::Invalid;
         };
         if !metadata.is_file() || metadata.len() > 64 * 1024 {
             return Self::Invalid;
         }
-        let manifest = std::fs::read(path)
+        let mut bytes = Vec::new();
+        if file.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+            return Self::Invalid;
+        }
+        let manifest = serde_json::from_slice::<AppleReleaseManifest>(&bytes)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<AppleReleaseManifest>(&bytes).ok())
             .and_then(AppleReleaseManifest::validate);
         manifest.map(Self::Configured).unwrap_or(Self::Invalid)
     }
@@ -220,5 +226,34 @@ impl MacRelease {
                 filename: self.filename.clone(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn release_manifest_read_is_bounded_and_regular() {
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(".cache")
+            .join(format!("apple-manifest-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("release.json");
+        std::fs::write(&file, b"{\"schema_version\":1,\"releases\":[]}").unwrap();
+        assert!(matches!(
+            AppleReleaseSource::read(&file),
+            AppleReleaseSource::Configured(_)
+        ));
+        std::fs::write(&file, vec![b' '; 64 * 1024 + 1]).unwrap();
+        assert!(matches!(
+            AppleReleaseSource::read(&file),
+            AppleReleaseSource::Invalid
+        ));
+        assert!(matches!(
+            AppleReleaseSource::read(&directory),
+            AppleReleaseSource::Invalid
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
