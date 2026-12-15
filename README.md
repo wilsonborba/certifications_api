@@ -57,3 +57,11 @@ git cliff -o CHANGELOG.md --tag <tag>
 ## License
 
 Proprietary © Asodya. All rights reserved.
+
+### Apple installation channels
+
+`CERTIFICATIONS_APPLE_RELEASE_MANIFEST_PATH` selects a private, operator-owned JSON release manifest at service startup. Omit it until a real channel is approved. Missing configuration returns `available: false` from `GET /downloads/macos-arm64`, `/downloads/macos-x64` and `/downloads/ios`. An unreadable or invalid configured manifest returns 503. This reader does not register, sign, notarize, publish or activate releases.
+
+The schema is `{"schema_version":1,"releases":[...]}`. Mac entries use `platform` (`macos-arm64` or `macos-x64`), `version`, positive `build_number`, safe `.zip` `filename`, `size_bytes` (at most 512 MiB), `sha256`, app-scoped `fsm_key`, `architectures`, `minimum_os_version`, `signing_team_id`, `signing_identity_sha256`, nonzero UUID `notarization_id` and `readiness_receipt_sha256`. Operators must first verify the exact signed and notarized package, including every nested binary and a real install/launch, and preserve the referenced readiness receipt. These attestations are not a substitute for signing verification. Mac metadata exposes only the fixed gateway byte path; GET and HEAD `/downloads/{macos-arm64|macos-x64}/zip` use existing scoped FSM transport. GET withholds the terminal chunk until exact length, digest and EOF match. Neither FSM keys nor signing/operator records appear in public metadata.
+
+iOS entries use `platform: "ios"`, `version`, positive `build_number`, `channel` (`app_store` or `testflight`), strict official `install_url`, `readiness_receipt_sha256` and past RFC3339 `verified_at`. One approved app supports iPhone and iPad. Unsigned device applications, simulator applications, arbitrary URLs and IPA downloads are not installation channels. Verify bundle identity, real device installation and study-link association before configuring availability. Replace the manifest and restart only through reviewed release operations; the reader snapshots configuration at startup and writes nothing.

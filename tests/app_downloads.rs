@@ -245,3 +245,103 @@ async fn exact_size_corrupt_terminal_bytes_are_never_emitted() {
         .unwrap();
     assert!(stream.next().await.unwrap().is_err());
 }
+
+#[tokio::test]
+async fn apple_channels_fail_closed_and_verified_release_streams_exact_bytes() {
+    use certifications_api::domain::apple_releases::{AppleReleaseManifest, AppleReleaseSource};
+    let bytes = b"synthetic signed-package byte fixture, not an Apple application";
+    let manifest = json!({"schema_version":1,"releases":[{
+        "platform":"macos-arm64","version":"2.4.0","build_number":18,
+        "filename":"certifications-macos-universal.zip","size_bytes":bytes.len(),"sha256":sha256_hex(bytes),
+        "fsm_key":"certifications/releases/apple-fixture","architectures":["arm64","x86_64"],
+        "signing_team_id":"QA12345678","signing_identity_sha256":"a".repeat(64),
+        "notarization_id":"00000000-0000-4000-8000-000000000079",
+        "readiness_receipt_sha256":"b".repeat(64),"minimum_os_version":"10.15"
+    },{"platform":"ios","version":"2.4.0","build_number":18,
+        "install_url":"https://testflight.apple.com/join/AbCd1234","channel":"testflight",
+        "readiness_receipt_sha256":"c".repeat(64),"verified_at":"2026-01-01T00:00:00Z"}]});
+    let source = AppleReleaseSource::Configured(
+        serde_json::from_value::<AppleReleaseManifest>(manifest.clone())
+            .unwrap()
+            .validate()
+            .unwrap(),
+    );
+    let mut store = Store::fixture().await;
+    let fsm = MemoryFsm::new();
+    fsm.seed("certifications/releases/apple-fixture", bytes);
+    store.fsm = fsm.clone();
+    let app = presentation::app_downloads::routes_with_source(source).with_state(App {
+        store,
+        settings: fixture_settings(),
+        quotas: Default::default(),
+        signatures: Default::default(),
+    });
+    let (status, _, body) = call(&app, "GET", "/downloads/macos-arm64", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    let meta: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(meta["available"], true);
+    assert_eq!(
+        meta["download_path"],
+        "/apps/certifications/v1/downloads/macos-arm64/zip"
+    );
+    assert!(!String::from_utf8(body).unwrap().contains("fsm_key"));
+    let (status, headers, body) =
+        call(&app, "GET", "/downloads/macos-arm64/zip", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, bytes);
+    assert_eq!(headers["content-type"], "application/zip");
+    let (status, _, body) = call(&app, "HEAD", "/downloads/macos-arm64/zip", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_empty());
+    let (status, _, body) = call(&app, "GET", "/downloads/ios", None, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["distribution"],
+        "testflight"
+    );
+    let (status, _, _) = call(&app, "GET", "/downloads/ios/ipa", None, false).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let mut bad = manifest.clone();
+    bad["releases"][1]["install_url"] = json!("https://untrusted.example/app");
+    assert!(
+        serde_json::from_value::<AppleReleaseManifest>(bad)
+            .unwrap()
+            .validate()
+            .is_none()
+    );
+    let mut bad = manifest;
+    bad["releases"][0]["fsm_key"] = json!("https://untrusted.example/app.zip");
+    assert!(
+        serde_json::from_value::<AppleReleaseManifest>(bad)
+            .unwrap()
+            .validate()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn apple_unconfigured_and_invalid_sources_have_distinct_safe_states() {
+    use certifications_api::domain::apple_releases::AppleReleaseSource;
+    for (source, expected) in [
+        (AppleReleaseSource::Unconfigured, StatusCode::OK),
+        (AppleReleaseSource::Invalid, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let app = presentation::app_downloads::routes_with_source(source).with_state(App {
+            store: Store::fixture().await,
+            settings: fixture_settings(),
+            quotas: Default::default(),
+            signatures: Default::default(),
+        });
+        for platform in ["macos-arm64", "macos-x64", "ios"] {
+            let (status, _, body) =
+                call(&app, "GET", &format!("/downloads/{platform}"), None, false).await;
+            assert_eq!(status, expected);
+            if status == StatusCode::OK {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({"available":false,"platform":platform})
+                );
+            }
+        }
+    }
+}
