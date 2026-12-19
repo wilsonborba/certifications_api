@@ -43,7 +43,11 @@ async fn fixture() -> (Router, std::sync::Arc<MemoryFsm>) {
     let mut store = Store::fixture().await;
     let fsm = MemoryFsm::new();
     store.fsm = fsm.clone();
-    let app = presentation::router(App {
+    let app = presentation::app_downloads::routes_with_source(
+        certifications_api::domain::apple_releases::AppleReleaseSource::Unconfigured,
+    )
+    .layer(axum::middleware::from_fn(presentation::auth::admin_guard))
+    .with_state(App {
         store,
         settings: fixture_settings(),
         quotas: Default::default(),
@@ -344,4 +348,340 @@ async fn apple_unconfigured_and_invalid_sources_have_distinct_safe_states() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn macos_and_ios_register_activate_and_stream_via_app_releases() {
+    let (app, fsm) = fixture().await;
+    let cases = [
+        (
+            "macos",
+            "releases/macos/one",
+            b"macos-zip-fixture-bytes".as_slice(),
+            "/apps/certifications/v1/downloads/macos/development.zip",
+            "/downloads/macos/development.zip",
+            "application/zip",
+            "certifications-macos-universal-development.zip",
+        ),
+        (
+            "ios",
+            "releases/ios/one",
+            b"ios-ipa-fixture-bytes".as_slice(),
+            "/apps/certifications/v1/downloads/ios/manual.ipa",
+            "/downloads/ios/manual.ipa",
+            "application/octet-stream",
+            "certifications-ios-universal-manual.ipa",
+        ),
+    ];
+
+    for (platform, fsm_ref, bytes, expected_url, local_path, expected_mime, expected_name) in cases
+    {
+        fsm.seed(fsm_ref, bytes);
+        let input = json!({
+            "version": "2.6.0",
+            "build_number": 42,
+            "sha256": sha256_hex(bytes),
+            "size_bytes": bytes.len(),
+            "fsm_ref": fsm_ref
+        });
+        let (st, _, body) = call(
+            &app,
+            "POST",
+            &format!("/admin/downloads/{platform}"),
+            Some(input),
+            true,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let staged: Value = serde_json::from_slice(&body).unwrap();
+        let activate_path = format!(
+            "/admin/downloads/{platform}/{}/activate",
+            staged["id"].as_str().unwrap()
+        );
+        assert_eq!(
+            call(&app, "POST", &activate_path, None, true).await.0,
+            StatusCode::OK
+        );
+
+        let (st, _, body) = call(&app, "GET", &format!("/downloads/{platform}"), None, false).await;
+        assert_eq!(st, StatusCode::OK);
+        let meta: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["available"], true);
+        assert_eq!(meta["source"], "fsm");
+        assert_eq!(meta["platform"], platform);
+        assert_eq!(meta["version"], "2.6.0");
+        assert_eq!(meta["build_number"], 42);
+        assert_eq!(meta["download_url"], expected_url);
+        assert_eq!(meta["filename"], expected_name);
+        assert_eq!(meta["sha256"], sha256_hex(bytes));
+
+        let (st, headers, body) = call(&app, "GET", local_path, None, false).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, bytes);
+        assert_eq!(headers["content-type"], expected_mime);
+        assert_eq!(headers["etag"], format!("\"{}\"", sha256_hex(bytes)));
+
+        let (st, headers, body) = call(&app, "HEAD", local_path, None, false).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(body.is_empty());
+        assert_eq!(headers["content-length"], bytes.len().to_string());
+    }
+}
+
+#[tokio::test]
+async fn github_fallback_resolves_caches_streams_and_supports_range() {
+    use axum::{http::HeaderMap, response::Response, routing::get};
+    use certifications_api::domain::{
+        app_releases::GithubReleaseFallback, apple_releases::AppleReleaseSource,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mac_bytes = b"0123456789abcdef-macos".to_vec();
+    let ios_bytes = b"0123456789abcdef-ios".to_vec();
+    let mac_sha = sha256_hex(&mac_bytes);
+    let ios_sha = sha256_hex(&ios_bytes);
+    let api_hits = Arc::new(AtomicUsize::new(0));
+    let api_hits_srv = api_hits.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let base_srv = base.clone();
+    let mac_bytes_srv = mac_bytes.clone();
+    let ios_bytes_srv = ios_bytes.clone();
+    let mac_sha_srv = mac_sha.clone();
+
+    let mock_gh = Router::new()
+        .route(
+            "/releases",
+            get(move || {
+                let api_hits_srv = api_hits_srv.clone();
+                let base_srv = base_srv.clone();
+                let mac_sha_srv = mac_sha_srv.clone();
+                let mac_len = mac_bytes_srv.len();
+                let ios_len = ios_bytes_srv.len();
+                async move {
+                    api_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let sums_url = format!("{base_srv}/dl/SHA256SUMS");
+                    let payload = json!([
+                        {
+                            "tag_name": "v9.9.9-draft",
+                            "draft": true,
+                            "prerelease": false,
+                            "assets": [{
+                                "name": "certifications-9.9.9-macos-universal-development.zip",
+                                "size": mac_len,
+                                "browser_download_url": format!("{base_srv}/dl/mac.zip"),
+                                "digest": format!("sha256:{mac_sha_srv}")
+                            }]
+                        },
+                        {
+                            "tag_name": "v2.5.1-rc1",
+                            "draft": false,
+                            "prerelease": true,
+                            "assets": [{
+                                "name": "certifications-2.5.1-rc1-macos-universal-development.zip",
+                                "size": mac_len,
+                                "browser_download_url": format!("{base_srv}/dl/mac.zip"),
+                                "digest": format!("sha256:{mac_sha_srv}")
+                            }]
+                        },
+                        {
+                            "tag_name": "v2.4.0",
+                            "draft": false,
+                            "prerelease": false,
+                            "assets": [
+                                {
+                                    "name": "certifications-2.4.0-macos-universal-development.zip",
+                                    "size": mac_len,
+                                    "browser_download_url": format!("{base_srv}/dl/mac.zip"),
+                                    "digest": format!("sha256:{mac_sha_srv}")
+                                },
+                                {
+                                    "name": "certifications-2.4.0-ios-universal-manual.ipa",
+                                    "size": ios_len,
+                                    "browser_download_url": format!("{base_srv}/dl/ios.ipa")
+                                },
+                                {
+                                    "name": "SHA256SUMS",
+                                    "size": 120,
+                                    "browser_download_url": sums_url
+                                }
+                            ]
+                        }
+                    ]);
+                    (StatusCode::OK, axum::Json(payload))
+                }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS",
+            get({
+                let ios_sha = ios_sha.clone();
+                move || {
+                    let body =
+                        format!("{ios_sha}  certifications-2.4.0-ios-universal-manual.ipa\n");
+                    async move { (StatusCode::OK, body) }
+                }
+            }),
+        )
+        .route(
+            "/dl/mac.zip",
+            get({
+                let mac_bytes = mac_bytes.clone();
+                move |headers: HeaderMap| {
+                    let mac_bytes = mac_bytes.clone();
+                    async move {
+                        if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok())
+                            && range == "bytes=0-3"
+                        {
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header("content-length", "4")
+                                .header("content-range", format!("bytes 0-3/{}", mac_bytes.len()))
+                                .body(Body::from(mac_bytes[0..4].to_vec()))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-length", mac_bytes.len().to_string())
+                            .body(Body::from(mac_bytes))
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/dl/ios.ipa",
+            get({
+                let ios_bytes = ios_bytes.clone();
+                move || {
+                    let ios_bytes = ios_bytes.clone();
+                    async move {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-length", ios_bytes.len().to_string())
+                            .body(Body::from(ios_bytes))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, mock_gh).await.unwrap() });
+
+    let github = GithubReleaseFallback::for_mock(format!("{base}/releases"));
+    let app =
+        presentation::app_downloads::routes_with_sources(AppleReleaseSource::Unconfigured, github)
+            .with_state(App {
+                store: Store::fixture().await,
+                settings: fixture_settings(),
+                quotas: Default::default(),
+                signatures: Default::default(),
+            });
+
+    // Stable v2.4.0 is preferred over draft v9.9.9 and prerelease v2.5.1-rc1.
+    let (st, _, body) = call(&app, "GET", "/downloads/macos", None, false).await;
+    assert_eq!(st, StatusCode::OK);
+    let mac_meta: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(mac_meta["available"], true);
+    assert_eq!(mac_meta["source"], "github");
+    assert_eq!(mac_meta["version"], "2.4.0");
+    assert!(mac_meta["build_number"].is_null());
+    assert_eq!(mac_meta["sha256"], mac_sha);
+    assert_eq!(
+        mac_meta["filename"],
+        "certifications-2.4.0-macos-universal-development.zip"
+    );
+
+    // iOS resolves SHA-256 from SHA256SUMS asset and hits cache (api_hits stays 1!).
+    let (st, _, body) = call(&app, "GET", "/downloads/ios", None, false).await;
+    assert_eq!(st, StatusCode::OK);
+    let ios_meta: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ios_meta["source"], "github");
+    assert_eq!(ios_meta["version"], "2.4.0");
+    assert_eq!(ios_meta["sha256"], ios_sha);
+    assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+
+    // HEAD, full GET, and Range GET all work.
+    let (st, headers, body) = call(
+        &app,
+        "HEAD",
+        "/downloads/macos/development.zip",
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body.is_empty());
+    assert_eq!(headers["content-length"], mac_bytes.len().to_string());
+    assert_eq!(headers["accept-ranges"], "bytes");
+
+    let (st, _, body) = call(&app, "GET", "/downloads/macos/development.zip", None, false).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, mac_bytes);
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/downloads/macos/development.zip")
+        .header("range", "bytes=0-3")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers()["content-range"],
+        format!("bytes 0-3/{}", mac_bytes.len())
+    );
+    let chunk = to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&chunk[..], b"0123");
+
+    let (st, _, body) = call(&app, "GET", "/downloads/ios/manual.ipa", None, false).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, ios_bytes);
+
+    server.abort();
+}
+
+#[test]
+fn trusted_github_download_url_validation_rejects_untrusted_hosts() {
+    use certifications_api::domain::app_releases::{
+        is_safe_byte_range, is_trusted_github_download_url,
+    };
+    use reqwest::Url;
+
+    let allowed = [
+        "https://github.com/wilsonborba/certifications/releases/download/v2.4.0/certifications-2.4.0-ios-universal-manual.ipa",
+        "https://objects.githubusercontent.com/github-production-release-asset-123/abc",
+        "https://release-assets.githubusercontent.com/asset.zip",
+    ];
+    for raw in allowed {
+        assert!(
+            is_trusted_github_download_url(&Url::parse(raw).unwrap()),
+            "expected trusted URL: {raw}"
+        );
+    }
+
+    let rejected = [
+        "http://github.com/wilsonborba/certifications/releases/download/v2.4.0/a.ipa",
+        "https://github.com/otheruser/certifications/releases/download/v2.4.0/a.ipa",
+        "https://github.com/wilsonborba/certifications/archive/main.zip",
+        "https://evil.example/certifications.ipa",
+        "https://githubusercontent.com/evil",
+        "https://evil.githubusercontent.com.attacker.com/a",
+        "https://user:pass@objects.githubusercontent.com/a",
+        "https://objects.githubusercontent.com:8443/a",
+    ];
+    for raw in rejected {
+        assert!(
+            !is_trusted_github_download_url(&Url::parse(raw).unwrap()),
+            "expected rejected URL: {raw}"
+        );
+    }
+
+    assert!(is_safe_byte_range("bytes=0-1023"));
+    assert!(is_safe_byte_range("bytes=100-"));
+    assert!(!is_safe_byte_range("items=0-10"));
+    assert!(!is_safe_byte_range("bytes=0-10\r\nX-Injected: 1"));
 }
