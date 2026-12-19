@@ -65,6 +65,28 @@ async fn service_starts_on_test_port_and_answers_health_ready_and_log_stream() {
         serde_json::json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")})
     );
 
+    let version = client
+        .get(format!("http://{addr}/version"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(version.status(), 200);
+    let version_json = version.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(version_json["message"]["code"], "version_retrieved");
+    assert_eq!(
+        version_json["message"]["text"],
+        "Certifications backend version retrieved."
+    );
+    assert_eq!(version_json["data"]["app_id"], "certifications");
+    assert_eq!(version_json["data"]["version"], env!("CARGO_PKG_VERSION"));
+    let deployed_at = version_json["data"]["deployed_at"].as_str().unwrap();
+    assert!(
+        deployed_at.ends_with("+07:00"),
+        "expected ICT +07:00 offset, got '{deployed_at}'"
+    );
+    let parsed = chrono::DateTime::parse_from_rfc3339(deployed_at).unwrap();
+    assert_eq!(parsed.offset().local_minus_utc(), 7 * 3600);
+
     let ready = client
         .get(format!("http://{addr}/ready"))
         .send()
