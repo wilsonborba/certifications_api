@@ -1,9 +1,9 @@
 use crate::domain::auth::reject_caller_authority_fields;
 use crate::{
-    core::Result,
+    core::{Error, Result},
     domain::{
         App,
-        app_releases::{self, Platform, RegisterInput},
+        app_releases::{self, GithubReleaseFallback, Platform, RegisterInput, UnifiedMetadata},
         apple_releases::{AppleRelease, AppleReleaseSource, IosChannel},
     },
     presentation::auth::AdminUser,
@@ -12,20 +12,33 @@ use axum::{
     Extension, Json, Router,
     body::Body,
     extract::{Path, State},
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     response::Response,
     routing::{get, post},
 };
 use serde_json::{Value, json};
 
 pub fn routes() -> Router<App> {
-    routes_with_source(AppleReleaseSource::from_env())
+    routes_with_sources(
+        AppleReleaseSource::from_env(),
+        GithubReleaseFallback::from_env(),
+    )
 }
+
 pub fn routes_with_source(source: AppleReleaseSource) -> Router<App> {
+    routes_with_sources(source, GithubReleaseFallback::disabled())
+}
+
+pub fn routes_with_sources(
+    source: AppleReleaseSource,
+    github: GithubReleaseFallback,
+) -> Router<App> {
     Router::new()
         .route("/downloads/{platform}", get(metadata))
         .route("/downloads/android/apk", get(android).head(android))
         .route("/downloads/linux-x64/tar.gz", get(linux).head(linux))
+        .route("/downloads/macos/development.zip", get(macos).head(macos))
+        .route("/downloads/ios/manual.ipa", get(ios).head(ios))
         .route(
             "/downloads/macos-arm64/zip",
             get(apple_bytes).head(apple_bytes),
@@ -35,49 +48,176 @@ pub fn routes_with_source(source: AppleReleaseSource) -> Router<App> {
             get(apple_bytes).head(apple_bytes),
         )
         .layer(Extension(source))
+        .layer(Extension(github))
         .route("/admin/downloads/{platform}", post(register))
         .route("/admin/downloads/{platform}/{id}/activate", post(activate))
 }
+
 async fn metadata(
     State(app): State<App>,
     Extension(source): Extension<AppleReleaseSource>,
+    Extension(github): Extension<GithubReleaseFallback>,
     Path(platform): Path<String>,
 ) -> Result<Json<Value>> {
-    if matches!(platform.as_str(), "macos-arm64" | "macos-x64" | "ios") {
+    if matches!(platform.as_str(), "macos-arm64" | "macos-x64") {
         return apple_metadata(&source, &platform);
     }
-    Ok(Json(json!(
-        app_releases::active(&app.store, Platform::parse(&platform)?)
-            .await?
-            .metadata
-    )))
+
+    let parsed = Platform::parse(&platform)?;
+
+    // 1. Primary: active verified row in app_releases (FSM bytes).
+    match app_releases::active(&app.store, parsed).await {
+        Ok(release) => {
+            return Ok(Json(json!(UnifiedMetadata::from_fsm(
+                parsed,
+                &release.metadata
+            ))));
+        }
+        Err(err) if err.0 == StatusCode::NOT_FOUND => {}
+        Err(err) => return Err(err),
+    }
+
+    // 2. Dynamic GitHub Releases fallback (zero hardcoded versions/sizes/hashes).
+    if github.is_enabled()
+        && let Ok(Some(asset)) = github.resolve(parsed).await
+    {
+        return Ok(Json(json!(UnifiedMetadata::from_github(&asset))));
+    }
+
+    // 3. For iOS only, fall back to AppleReleaseSource if configured or invalid.
+    if parsed == Platform::Ios {
+        return apple_metadata(&source, "ios");
+    }
+
+    Err(Error::missing())
 }
-async fn android(State(app): State<App>, method: Method) -> Result<Response> {
-    download(&app, Platform::Android, method).await
+
+async fn android(
+    State(app): State<App>,
+    Extension(github): Extension<GithubReleaseFallback>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    download(&app, &github, Platform::Android, method, &headers).await
 }
-async fn linux(State(app): State<App>, method: Method) -> Result<Response> {
-    download(&app, Platform::LinuxX64, method).await
+
+async fn linux(
+    State(app): State<App>,
+    Extension(github): Extension<GithubReleaseFallback>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    download(&app, &github, Platform::LinuxX64, method, &headers).await
 }
-async fn download(app: &App, platform: Platform, method: Method) -> Result<Response> {
-    let release = app_releases::active(&app.store, platform).await?;
-    let body = if method == Method::HEAD {
-        Body::empty()
-    } else {
-        Body::from_stream(app_releases::checked_stream(&app.store, &release).await?)
-    };
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, platform.mime())
-        .header(header::CONTENT_LENGTH, release.metadata.size_bytes)
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", platform.filename()),
-        )
-        .header(header::ETAG, format!("\"{}\"", release.metadata.sha256))
-        .header("x-content-type-options", "nosniff")
-        .body(body)
-        .expect("validated static release headers"))
+
+async fn macos(
+    State(app): State<App>,
+    Extension(github): Extension<GithubReleaseFallback>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    download(&app, &github, Platform::Macos, method, &headers).await
 }
+
+async fn ios(
+    State(app): State<App>,
+    Extension(github): Extension<GithubReleaseFallback>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    download(&app, &github, Platform::Ios, method, &headers).await
+}
+
+async fn download(
+    app: &App,
+    github: &GithubReleaseFallback,
+    platform: Platform,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    // 1. Primary: active FSM release verified by SHA-256 and exact byte length.
+    if let Ok(release) = app_releases::active(&app.store, platform).await {
+        let stream_result = if method == Method::HEAD {
+            Ok(None)
+        } else {
+            app_releases::checked_stream(&app.store, &release)
+                .await
+                .map(Some)
+        };
+        if let Ok(maybe_stream) = stream_result {
+            let body = match maybe_stream {
+                Some(stream) => Body::from_stream(stream),
+                None => Body::empty(),
+            };
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, platform.mime())
+                .header(header::CONTENT_LENGTH, release.metadata.size_bytes)
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", platform.filename()),
+                )
+                .header(header::ETAG, format!("\"{}\"", release.metadata.sha256))
+                .header("x-content-type-options", "nosniff")
+                .body(body)
+                .expect("validated static release headers"));
+        }
+    }
+
+    // 2. Fallback: dynamic GitHub Releases asset streamed through trusted redirects.
+    if github.is_enabled()
+        && let Some(asset) = github.resolve(platform).await?
+    {
+        let head_only = method == Method::HEAD;
+        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        if head_only {
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, platform.mime())
+                .header(header::CONTENT_LENGTH, asset.size_bytes)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", asset.filename),
+                )
+                .header(header::ETAG, format!("\"{}\"", asset.sha256))
+                .header("x-content-type-options", "nosniff")
+                .body(Body::empty())
+                .expect("validated static release headers"));
+        }
+
+        let upstream = github.send_download(&asset, false, range).await?;
+        let status = upstream.status();
+        if status != StatusCode::OK && status != StatusCode::PARTIAL_CONTENT {
+            return Err(Error::unavailable());
+        }
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, platform.mime())
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", asset.filename),
+            )
+            .header(header::ETAG, format!("\"{}\"", asset.sha256))
+            .header("x-content-type-options", "nosniff");
+        if let Some(len) = upstream.content_length() {
+            builder = builder.header(header::CONTENT_LENGTH, len);
+        } else if status == StatusCode::OK {
+            builder = builder.header(header::CONTENT_LENGTH, asset.size_bytes);
+        }
+        if let Some(cr) = upstream.headers().get(header::CONTENT_RANGE) {
+            builder = builder.header(header::CONTENT_RANGE, cr.clone());
+        }
+        let stream = upstream.bytes_stream();
+        return Ok(builder
+            .body(Body::from_stream(stream))
+            .expect("validated static release headers"));
+    }
+
+    Err(Error::missing())
+}
+
 async fn register(
     State(app): State<App>,
     _: AdminUser,
@@ -94,6 +234,7 @@ async fn register(
         Json(json!({"id":release.id,"active":false,"metadata":release.metadata})),
     ))
 }
+
 async fn activate(
     State(app): State<App>,
     _: AdminUser,
@@ -119,6 +260,7 @@ fn apple_metadata(source: &AppleReleaseSource, platform: &str) -> Result<Json<Va
             "build_number":ios.build_number,"distribution":match ios.channel {IosChannel::AppStore=>"app_store",IosChannel::Testflight=>"testflight"},"install_url":ios.install_url}),
     }))
 }
+
 async fn apple_bytes(
     State(app): State<App>,
     Extension(source): Extension<AppleReleaseSource>,
