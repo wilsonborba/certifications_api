@@ -167,9 +167,9 @@ async fn workflow(postgres: Option<String>) {
         .try_init();
     let state = Upstream::default();
     let app = Router::new()
-        .route("/me/files/file-one", get(file_meta))
-        .route("/me/files/file-one/content", get(file_bytes))
-        .route("/me/notes/note-one", get(note))
+        .route("/files/file-one", get(file_meta))
+        .route("/files/file-one/content", get(file_bytes))
+        .route("/notes/note-one", get(note))
         .route("/certifications/media", post(put_media))
         .route(
             "/certifications/media/{key}",
@@ -398,7 +398,7 @@ async fn postgres_prepared_file_and_note_complete_generation_review_and_publish(
 
 #[tokio::test]
 async fn prepared_copy_rejects_stale_revision_wrong_digest_and_unscoped_refs_before_upload() {
-    let app = Router::new().route("/me/notes/note-one", get(note));
+    let app = Router::new().route("/notes/note-one", get(note));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

@@ -36,7 +36,7 @@ impl Annotations {
         let mut url = self.base.clone();
         {
             let mut segments = url.path_segments_mut().map_err(|_| Error::unavailable())?;
-            segments.pop_if_empty().push("me").push(kind).push(id);
+            segments.pop_if_empty().push(kind).push(id);
             if content {
                 segments.push("content");
             }
