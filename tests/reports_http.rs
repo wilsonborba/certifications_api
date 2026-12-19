@@ -282,7 +282,7 @@ async fn reports_owner_render_jobs_and_dataset_queries_never_send_privileged_key
 
     let app = Router::new()
         .route(
-            "/apps/reports/v1/me/render_jobs",
+            "/apps/reports/v1/render_jobs",
             post({
                 let state = auth_seen.clone();
                 move |headers: HeaderMap, Json(body): Json<CreateRenderJobInput>| {
@@ -319,7 +319,7 @@ async fn reports_owner_render_jobs_and_dataset_queries_never_send_privileged_key
             }),
         )
         .route(
-            "/apps/reports/v1/me/render_jobs/{id}",
+            "/apps/reports/v1/render_jobs/{id}",
             axum::routing::delete({
                 let state = auth_seen.clone();
                 move |headers: HeaderMap, Path(_id): Path<String>| {
