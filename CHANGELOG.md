@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-20
+
+### Added
+
+- Add Rule 29 `GET /version` endpoint (no database query) returning `message.code = "version_retrieved"`, `data.app_id = "certifications"`, `data.version`, and ICT `data.deployed_at` (`+07:00`).
+- Add `build.rs` reading `CERTIFICATIONS_DEPLOYED_AT` with a pure `std::time::SystemTime` UTC+7 ISO-8601 fallback.
+
 ## [2.6.0] - 2026-12-20
 
 ### Added
