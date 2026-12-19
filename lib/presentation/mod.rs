@@ -21,6 +21,22 @@ pub fn router(app: App) -> Router {
                 Json(serde_json::json!({ "status": "ok", "version": env!("CARGO_PKG_VERSION") }))
             }),
         )
+        .route(
+            "/version",
+            get(|| async {
+                Json(serde_json::json!({
+                    "message": {
+                        "code": "version_retrieved",
+                        "text": "Certifications backend version retrieved."
+                    },
+                    "data": {
+                        "app_id": "certifications",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "deployed_at": env!("CERTIFICATIONS_DEPLOYED_AT")
+                    }
+                }))
+            }),
+        )
         .route("/ready", get(ready))
         .merge(app_downloads::routes())
         .merge(studies::routes())
