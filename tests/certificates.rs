@@ -688,7 +688,7 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     let (status, page) = call(
         &app,
         "GET",
-        "/me/certificates?limit=1&offset=0",
+        "/certificates?limit=1&offset=0",
         Some("learner-1"),
         None,
         None,
@@ -700,7 +700,7 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     let (_, own) = call(
         &app,
         "GET",
-        "/me/certificates?limit=1&offset=0",
+        "/certificates?limit=1&offset=0",
         Some(&owner),
         None,
         None,
@@ -714,7 +714,7 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     let (_, next) = call(
         &app,
         "GET",
-        "/me/certificates?limit=1&offset=1",
+        "/certificates?limit=1&offset=1",
         Some(&owner),
         None,
         None,
@@ -725,7 +725,7 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     let (_, foreign) = call(
         &app,
         "GET",
-        "/me/certificates",
+        "/certificates",
         Some("unrelated-owner"),
         None,
         None,
@@ -736,7 +736,7 @@ async fn certificate_identity_idempotent_issuance_snapshot_files_and_revocation(
     let (status, _) = call(
         &app,
         "GET",
-        "/me/certificates?limit=51",
+        "/certificates?limit=51",
         Some(&owner),
         None,
         None,
