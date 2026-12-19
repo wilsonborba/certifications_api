@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-20
+
+### Added
+
+- Unify app downloads across `android`, `linux-x64`, `macos`, and `ios` with migration `028_v2_apple_app_releases.sql` widening `app_releases.platform` to `('android', 'linux-x64', 'macos', 'ios')`.
+- Add `GET/HEAD /downloads/macos/development.zip` and `GET/HEAD /downloads/ios/manual.ipa` served by the same unified download handler as `android` and `linux-x64`.
+- Add dynamic GitHub Releases fallback (`CERTIFICATIONS_GITHUB_RELEASES_URL`, 5-minute TTL cache, zero hardcoded versions/sizes/hashes) with SHA-256 extraction from asset `digest` or `SHA256SUMS`, `HEAD`/`GET`/`Range` streaming, and strict trusted-redirect validation.
+
+### Changed
+
+- Return unified metadata fields (`available`, `platform`, `version`, `build_number`, `sha256`, `size_bytes`, `download_url`, `filename`, `source`) on `GET /downloads/{platform}` for all 4 platforms while keeping existing `android` and `linux-x64` fields intact and preserving `macos-arm64`/`macos-x64` notarized routes.
+
 ## [2.5.0] - 2026-12-20
 
 ### Changed
