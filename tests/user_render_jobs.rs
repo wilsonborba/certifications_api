@@ -84,9 +84,9 @@ async fn owner_jobs_use_authorized_dataset_rows_and_cleanup_after_revocation_wit
  {
     let state = Fixture::default();
     let app = Router::new()
-        .route("/me/render_jobs", post(create))
+        .route("/render_jobs", post(create))
         .route(
-            "/me/render_jobs/{id}",
+            "/render_jobs/{id}",
             axum::routing::get(read).delete(discard),
         )
         .with_state(state.clone());
@@ -165,7 +165,7 @@ async fn descriptors_reject_oversized_bodies_before_waiting_and_preserve_safe_st
         response::Response,
     };
     let app = Router::new().route(
-        "/me/render_jobs/{id}",
+        "/render_jobs/{id}",
         axum::routing::get(|Path(id): Path<String>| async move {
             if id == "declared" {
                 return Response::builder()

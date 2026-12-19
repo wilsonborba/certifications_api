@@ -1228,7 +1228,7 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
     let (st, public_owner_stats) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{quiz_id}/statistics"),
+        &format!("/quizzes/{quiz_id}/statistics"),
         Some("author-1"),
         None,
     )
@@ -1238,16 +1238,16 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
     let (st, public_other_owner_stats) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{quiz_id}/statistics"),
+        &format!("/quizzes/{quiz_id}/statistics"),
         Some("other-author"),
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert!(public_other_owner_stats.get("score_distribution").is_none());
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(public_other_owner_stats, stats);
     let (st, public_admin_stats) = call_with_access_level(
         &app,
-        &format!("/me/quizzes/{quiz_id}/statistics"),
+        &format!("/quizzes/{quiz_id}/statistics"),
         "admin-1",
         1,
     )
@@ -1476,37 +1476,12 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert!(private_stats.get("score_distribution").is_none());
-    let (st, private_stats_with_identity) = call(
-        &app,
-        "GET",
-        &format!("/quizzes/{quiz_id}/statistics"),
-        Some("author-1"),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-    assert!(
-        private_stats_with_identity
-            .get("score_distribution")
-            .is_none()
-    );
-
-    let (st, missing_identity_stats) = call(
-        &app,
-        "GET",
-        &format!("/me/quizzes/{quiz_id}/statistics"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
-    assert!(missing_identity_stats.get("score_distribution").is_none());
     let doc_store = memory_docs(&store.docs).unwrap();
     doc_store.reset_read_count();
     let (st, other_owner_stats) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{quiz_id}/statistics"),
+        &format!("/quizzes/{quiz_id}/statistics"),
         Some("other-author"),
         None,
     )
@@ -1519,7 +1494,7 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
     let (st, private_owner_stats) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{quiz_id}/statistics"),
+        &format!("/quizzes/{quiz_id}/statistics"),
         Some("author-1"),
         None,
     )
@@ -1555,7 +1530,7 @@ async fn catalog_discovery_tags_no_answer_leaks_and_restricted_report_refusal() 
 
     let (st, private_admin_stats) = call_with_access_level(
         &app,
-        &format!("/me/quizzes/{quiz_id}/statistics"),
+        &format!("/quizzes/{quiz_id}/statistics"),
         "admin-1",
         1,
     )
@@ -1633,7 +1608,7 @@ async fn test_owner_quiz_summary() {
     let (st, summary) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{quiz_id}/summary"),
+        &format!("/quizzes/{quiz_id}/summary"),
         Some("owner-52"),
         None,
     )
@@ -1662,7 +1637,7 @@ async fn test_owner_quiz_summary() {
     // B. Admin can read summary.
     let (st, admin_summary) = call_with_access_level(
         &app,
-        &format!("/me/quizzes/{quiz_id}/summary"),
+        &format!("/quizzes/{quiz_id}/summary"),
         "admin-user",
         1,
     )
@@ -1675,7 +1650,7 @@ async fn test_owner_quiz_summary() {
     let (st, other_body) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{quiz_id}/summary"),
+        &format!("/quizzes/{quiz_id}/summary"),
         Some("other-user"),
         None,
     )
@@ -1687,7 +1662,7 @@ async fn test_owner_quiz_summary() {
     let (st, _) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{quiz_id}/summary"),
+        &format!("/quizzes/{quiz_id}/summary"),
         None,
         None,
     )
@@ -1698,7 +1673,7 @@ async fn test_owner_quiz_summary() {
     let (st, _) = call(
         &app,
         "GET",
-        "/me/quizzes/nonexistent-quiz-id/summary",
+        "/quizzes/nonexistent-quiz-id/summary",
         Some("owner-52"),
         None,
     )
@@ -1730,7 +1705,7 @@ async fn test_owner_quiz_summary() {
     let (st, empty_summary) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{empty_quiz_id}/summary"),
+        &format!("/quizzes/{empty_quiz_id}/summary"),
         Some("owner-52"),
         None,
     )
@@ -1756,7 +1731,7 @@ async fn test_owner_quiz_summary() {
     let (st, no_ver_summary) = call(
         &app,
         "GET",
-        &format!("/me/quizzes/{no_ver_quiz_id}/summary"),
+        &format!("/quizzes/{no_ver_quiz_id}/summary"),
         Some("owner-52"),
         None,
     )

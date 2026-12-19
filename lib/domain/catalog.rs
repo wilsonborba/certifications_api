@@ -772,6 +772,29 @@ pub async fn get_public_quiz_statistics(
     calculate_quiz_statistics(store, quiz_id, language, "public").await
 }
 
+pub async fn get_quiz_statistics(
+    store: &Store,
+    caller: Option<&CallerIdentity>,
+    quiz_id: &str,
+    language: Option<&str>,
+) -> Result<PublicQuizStats> {
+    let row = sqlx::query("SELECT owner_id, visibility FROM quizzes WHERE id = $1")
+        .bind(quiz_id)
+        .fetch_optional(&store.db)
+        .await?
+        .ok_or_else(Error::missing)?;
+    let owner_id: String = row.try_get("owner_id")?;
+    let visibility: String = row.try_get("visibility")?;
+    if visibility == "public" {
+        return calculate_quiz_statistics(store, quiz_id, language, "public").await;
+    }
+    let Some(caller) = caller else {
+        return Err(Error::missing());
+    };
+    require_owner_or_admin(caller, &owner_id)?;
+    calculate_quiz_statistics(store, quiz_id, language, "restricted").await
+}
+
 pub async fn get_owner_quiz_statistics(
     store: &Store,
     caller: &CallerIdentity,

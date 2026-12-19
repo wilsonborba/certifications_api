@@ -40,33 +40,36 @@ fn parse_access_level(headers: &HeaderMap) -> Option<i64> {
         .and_then(|v| v.trim().parse::<i64>().ok())
 }
 
+pub fn optional_session_user(headers: &HeaderMap) -> Option<CallerIdentity> {
+    let user_id = headers
+        .get("x-uuid")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control))?
+        .to_string();
+
+    let access_level = parse_access_level(headers).unwrap_or(3);
+    let display_name = headers
+        .get("x-display-name")
+        .and_then(|v| v.to_str().ok())
+        .and_then(decode_display_name);
+
+    Some(CallerIdentity {
+        user_id,
+        access_level,
+        display_name,
+    })
+}
+
 pub struct SessionUser(pub CallerIdentity);
 
 impl<S: Send + Sync> FromRequestParts<S> for SessionUser {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let user_id = parts
-            .headers
-            .get("x-uuid")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control))
-            .ok_or_else(|| Error::unauthorized("identity_required: Authentication required"))?
-            .to_string();
-
-        let access_level = parse_access_level(&parts.headers).unwrap_or(3);
-        let display_name = parts
-            .headers
-            .get("x-display-name")
-            .and_then(|v| v.to_str().ok())
-            .and_then(decode_display_name);
-
-        Ok(Self(CallerIdentity {
-            user_id,
-            access_level,
-            display_name,
-        }))
+        optional_session_user(&parts.headers)
+            .map(Self)
+            .ok_or_else(|| Error::unauthorized("identity_required: Authentication required"))
     }
 }
 
