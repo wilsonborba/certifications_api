@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-20
+
+### Changed
+
+- Remove `/me/` from Certifications operational routes (`GET /certificates`, `GET /quizzes/{quiz_id}/summary`) and unify quiz statistics into `GET /quizzes/{quiz_id}/statistics` with optional session verification (`200` public for anyone, `404` private for anonymous callers, `403` private for non-owner/non-admin callers, `200` restricted for owner/admin callers). Keep `GET,PUT /me/identity` strictly for holder profile and identity.
+- Update upstream Reports client calls to `GET /projects/{project}/reports?readable=true`, `POST /render_jobs`, `GET /render_jobs/{job_id}`, and `DELETE /render_jobs/{job_id}`.
+- Update upstream Annotations client calls to remove the `/me/` prefix (`/{kind}/{id}` and `/{kind}/{id}/content`).
+
 ## [2.4.0] - 2026-12-15
 
 ### Added
