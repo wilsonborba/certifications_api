@@ -2354,7 +2354,7 @@ async fn source_recheck_blocks_first_png_persistence_but_keeps_completed_retry_a
     let delete_state = state.clone();
     let upstream = Router::new()
         .route(
-            "/me/render_jobs",
+            "/render_jobs",
             axum::routing::post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let state = create_state.clone();
                 async move {
@@ -2378,7 +2378,7 @@ async fn source_recheck_blocks_first_png_persistence_but_keeps_completed_retry_a
             }),
         )
         .route(
-            "/me/render_jobs/{id}",
+            "/render_jobs/{id}",
             axum::routing::get(move |headers: HeaderMap, Path(id): Path<String>| {
                 let state = get_state.clone();
                 async move {

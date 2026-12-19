@@ -26,7 +26,7 @@ struct IdentityBody {
 
 pub fn routes() -> Router<App> {
     Router::new()
-        .route("/me/certificates", get(list_certificates))
+        .route("/certificates", get(list_certificates))
         .route("/me/identity", get(get_identity).put(put_identity))
         .route(
             "/attempts/{attempt_id}/certificate",

@@ -408,7 +408,8 @@ impl HttpReports {
     ) -> Result<Vec<ReportPickerItem>> {
         let resp = self
             .http
-            .get(format!("{}/me/projects/{project}/reports", self.base_url))
+            .get(format!("{}/projects/{project}/reports", self.base_url))
+            .query(&[("readable", "true")])
             .header("x-uuid", user_id)
             .send()
             .await
@@ -823,7 +824,7 @@ impl ReportsClient for HttpReports {
         Box::pin(async move {
             let response = self
                 .http
-                .post(format!("{}/me/render_jobs", self.base_url))
+                .post(format!("{}/render_jobs", self.base_url))
                 .header("x-uuid", user_id)
                 .json(input)
                 .send()
@@ -859,7 +860,6 @@ impl ReportsClient for HttpReports {
             url.path_segments_mut()
                 .map_err(|_| Error::unavailable())?
                 .pop_if_empty()
-                .push("me")
                 .push("render_jobs")
                 .push(job_id);
             let response = self
@@ -886,7 +886,6 @@ impl ReportsClient for HttpReports {
             url.path_segments_mut()
                 .map_err(|_| Error::unavailable())?
                 .pop_if_empty()
-                .push("me")
                 .push("render_jobs")
                 .push(job_id);
             url.query_pairs_mut()

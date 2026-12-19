@@ -111,7 +111,7 @@ async fn actual_reports_strict_dto_and_material_source_recheck_gate_durable_cert
     let mut obsolete = serde_json::to_value(&input).unwrap();
     obsolete["originating_scope"] = json!("caller-controlled");
     let response = http
-        .post(format!("{base}/me/render_jobs"))
+        .post(format!("{base}/render_jobs"))
         .header("x-uuid", ALICE)
         .json(&obsolete)
         .send()
