@@ -29,6 +29,7 @@ pub enum Platform {
     Android,
     LinuxX64,
     Macos,
+    MacosInstaller,
     Ios,
 }
 
@@ -38,6 +39,7 @@ impl Platform {
             "android" => Ok(Self::Android),
             "linux-x64" => Ok(Self::LinuxX64),
             "macos" => Ok(Self::Macos),
+            "macos-installer" => Ok(Self::MacosInstaller),
             "ios" => Ok(Self::Ios),
             _ => Err(Error::missing()),
         }
@@ -47,6 +49,7 @@ impl Platform {
             Self::Android => "android",
             Self::LinuxX64 => "linux-x64",
             Self::Macos => "macos",
+            Self::MacosInstaller => "macos-installer",
             Self::Ios => "ios",
         }
     }
@@ -55,6 +58,7 @@ impl Platform {
             Self::Android => "certifications-android.apk",
             Self::LinuxX64 => "certifications-linux-x64.tar.gz",
             Self::Macos => "certifications-macos-universal-development.zip",
+            Self::MacosInstaller => "certifications-macos-universal-development.dmg",
             Self::Ios => "certifications-ios-universal-manual.ipa",
         }
     }
@@ -63,6 +67,7 @@ impl Platform {
             Self::Android => "/apps/certifications/v1/downloads/android/apk",
             Self::LinuxX64 => "/apps/certifications/v1/downloads/linux-x64/tar.gz",
             Self::Macos => "/apps/certifications/v1/downloads/macos/development.zip",
+            Self::MacosInstaller => "/apps/certifications/v1/downloads/macos/installer.dmg",
             Self::Ios => "/apps/certifications/v1/downloads/ios/manual.ipa",
         }
     }
@@ -71,6 +76,7 @@ impl Platform {
             Self::Android => "application/vnd.android.package-archive",
             Self::LinuxX64 => "application/gzip",
             Self::Macos => "application/zip",
+            Self::MacosInstaller => "application/x-apple-diskimage",
             Self::Ios => "application/octet-stream",
         }
     }
@@ -82,6 +88,13 @@ impl Platform {
                 .strip_prefix("certifications-")
                 .and_then(|rest| rest.strip_suffix("-macos-universal-development.zip"))
                 .is_some_and(|mid| !mid.is_empty()),
+            Self::MacosInstaller => {
+                name == "certifications-macos-universal.dmg"
+                    || name
+                        .strip_prefix("certifications-")
+                        .and_then(|rest| rest.strip_suffix("-macos-universal-development.dmg"))
+                        .is_some_and(|mid| !mid.is_empty())
+            }
             Self::Ios => name
                 .strip_prefix("certifications-")
                 .and_then(|rest| rest.strip_suffix("-ios-universal-manual.ipa"))
@@ -472,6 +485,7 @@ impl GithubReleaseFallback {
             Platform::Android,
             Platform::LinuxX64,
             Platform::Macos,
+            Platform::MacosInstaller,
             Platform::Ios,
         ];
 
