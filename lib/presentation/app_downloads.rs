@@ -35,6 +35,11 @@ pub fn routes_with_sources(
 ) -> Router<App> {
     Router::new()
         .route("/downloads/{platform}", get(metadata))
+        .route("/downloads/macos/installer", get(macos_installer_metadata))
+        .route(
+            "/downloads/macos/installer.dmg",
+            get(macos_installer).head(macos_installer),
+        )
         .route("/downloads/android/apk", get(android).head(android))
         .route("/downloads/linux-x64/tar.gz", get(linux).head(linux))
         .route("/downloads/macos/development.zip", get(macos).head(macos))
@@ -117,6 +122,37 @@ async fn macos(
     headers: HeaderMap,
 ) -> Result<Response> {
     download(&app, &github, Platform::Macos, method, &headers).await
+}
+
+async fn macos_installer_metadata(
+    State(app): State<App>,
+    Extension(github): Extension<GithubReleaseFallback>,
+) -> Result<Json<Value>> {
+    match app_releases::active(&app.store, Platform::MacosInstaller).await {
+        Ok(release) => {
+            return Ok(Json(json!(UnifiedMetadata::from_fsm(
+                Platform::MacosInstaller,
+                &release.metadata
+            ))));
+        }
+        Err(err) if err.0 == StatusCode::NOT_FOUND => {}
+        Err(err) => return Err(err),
+    }
+    if github.is_enabled()
+        && let Ok(Some(asset)) = github.resolve(Platform::MacosInstaller).await
+    {
+        return Ok(Json(json!(UnifiedMetadata::from_github(&asset))));
+    }
+    Err(Error::missing())
+}
+
+async fn macos_installer(
+    State(app): State<App>,
+    Extension(github): Extension<GithubReleaseFallback>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    download(&app, &github, Platform::MacosInstaller, method, &headers).await
 }
 
 async fn ios(
