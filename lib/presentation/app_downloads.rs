@@ -205,7 +205,15 @@ async fn download(
         && let Some(asset) = github.resolve(platform).await?
     {
         let head_only = method == Method::HEAD;
-        let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let expected_etag = format!("\"{}\"", asset.sha256);
+        let if_range_matches = headers
+            .get(header::IF_RANGE)
+            .is_none_or(|v| v.as_bytes() == expected_etag.as_bytes());
+        let range = if if_range_matches {
+            headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        } else {
+            None
+        };
         if head_only {
             return Ok(Response::builder()
                 .status(StatusCode::OK)
